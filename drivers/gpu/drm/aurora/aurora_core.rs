@@ -333,11 +333,36 @@ mod tests {
             0,
             [Some((0x60, 89)), None, None, None],
         );
-        /* M5 TA implicit parent on kick #1 must be class 1 (completion), never 3 */
+        /* M5 TA implicit parent on kick #1 must be class 1 (completion), never 3; event_mask=0 */
         let ta_dep = u64::from_le_bytes([
             ke[0x180], ke[0x181], ke[0x182], ke[0x183], ke[0x184], ke[0x185], ke[0x186], ke[0x187],
         ]);
         assert_eq!(ta_dep, 1);
+        let ta_ev = u64::from_le_bytes([
+            ke[0x140], ke[0x141], ke[0x142], ke[0x143], ke[0x144], ke[0x145], ke[0x146], ke[0x147],
+        ]);
+        assert_eq!(ta_ev, 0);
+
+        /* M5 TA with same-pair prior-FS dependency must encode class 2 + implicit parent class 1 = 0x6 */
+        cmd::encode_sksm_render_kick_entry(
+            &mut ke,
+            true,
+            false,
+            0,
+            2,
+            2,
+            1,
+            Some((1, 1, 2)),
+            0xffff_fc20_0010_0000,
+            0x71_0008_0000,
+            0xffff_fc20_0020_0000,
+            0,
+            [Some((0x60, 89)), None, None, None],
+        );
+        let ta_dep2 = u64::from_le_bytes([
+            ke[0x180], ke[0x181], ke[0x182], ke[0x183], ke[0x184], ke[0x185], ke[0x186], ke[0x187],
+        ]);
+        assert_eq!(ta_dep2, 0x6);
 
         cmd::encode_sksm_render_kick_entry(
             &mut ke,
@@ -347,7 +372,7 @@ mod tests {
             2,
             1,
             0,
-            Some((0, 1)),
+            Some((0, 1, 1)),
             0xffff_fc20_0010_4000,
             0x71_0008_4000,
             0xffff_fc20_0020_0080,
