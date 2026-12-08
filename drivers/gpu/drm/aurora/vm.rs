@@ -24,8 +24,8 @@ use crate::chip::{ChipSpec, PAGE_SIZE};
 use crate::driver::AuroraDrmDevice;
 use crate::fence::{AuroraFenceData, StampSlot};
 use crate::fw::{
-    ClassicRenderPipe, Firmware, FwObj, CL_R_FS_FW_STAMP_OFF, CL_R_FS_QSTATE_OFF,
-    CL_R_FS_USER_STAMP_OFF, CL_R_TA_QSTATE_OFF, CL_R_TA_USER_STAMP_OFF,
+    ClassicRenderPipe, Firmware, FwObj, CL_R_FS_QSTATE_OFF, CL_R_FS_USER_STAMP_OFF,
+    CL_R_TA_QSTATE_OFF, CL_R_TA_USER_STAMP_OFF,
 };
 use crate::gem::{self, AuroraBo};
 use crate::shim;
@@ -128,8 +128,8 @@ pub(crate) struct ClassicRenderPool {
     uma_submitted_fw: FwObj,
     pb_pages_fw: FwObj,
     _pb_blocks_fw: FwObj,
-    _pb_ring_fw: FwObj,
-    _pb_counter_fw: FwObj,
+    pb_ring_fw: FwObj,
+    pb_counter_fw: FwObj,
     pb_mgr_fw: FwObj,
     parameter_id: u32,
     uma_submitted: AtomicU64,
@@ -718,15 +718,14 @@ impl Vm {
     }
 
     /// Lazily create (once per device) and map (once per VM) the device-lifetime
-    /// Classic 27.2 compute UMA pool inside `[0x70_0400_0000..0x70_060c_0000)`, then
-    /// monotonically advance its firmware submission counter by 1.
-    /// Firmware-owned `descriptor_fw` and UMA lists are initialized once and never
-    /// zeroed in place while firmware is active.
-    pub(crate) fn acquire_classic_compute_pool(
+    /// Classic 27.2 compute UMA pool inside `[0x70_0400_0000..0x70_060c_0000)` WITHOUT
+    /// advancing the firmware submission counter yet (call `commit_classic_compute_pool`
+    /// after backpressure so aborted waits never leak a phantom counter increment).
+    pub(crate) fn ensure_classic_compute_mapped(
         &self,
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         fw: &Arc<Firmware>,
-    ) -> Result<ClassicComputePoolRefs> {
+    ) -> Result {
         let mut guard = fw.classic_comp_pool.lock();
         if guard.is_none() {
             *guard = Some(Self::create_classic_compute_pool(ddev, fw)?);
@@ -750,6 +749,17 @@ impl Vm {
             self.uat.tlbi_asid(self.asid);
             self.classic_compute_mapped.store(true, Ordering::Release);
         }
+        Ok(())
+    }
+
+    /// Monotonically advance the Classic 27.2 compute UMA submission counter by 1 right
+    /// before publication, returning its retained wire references.
+    pub(crate) fn commit_classic_compute_pool(
+        &self,
+        fw: &Arc<Firmware>,
+    ) -> Result<ClassicComputePoolRefs> {
+        let guard = fw.classic_comp_pool.lock();
+        let p = guard.as_ref().ok_or(ENODEV)?;
         let sub = p.submitted.fetch_add(1, Ordering::Relaxed) + 1;
         // SAFETY: `counter_fw.cpu` is a 16 KiB coherent DMA page, serialized by `fw.classic_comp_pool`.
         unsafe {
@@ -848,13 +858,14 @@ impl Vm {
         Ok(st.stamp_slot.clone())
     }
 
-    /// Return `(fs_fw_stamp_va, last_target, fs_event_id)` for an optional FS->Compute barrier.
+    /// Return `(fs_user_stamp_va, last_target, fs_event_id)` for an optional FS->Compute barrier
+    /// when this VM actually has an in-flight Classic render (using `user_stamp`, never `fw_stamp`).
     pub(crate) fn classic_render_barrier_info(&self) -> Option<(u64, u32, u32)> {
         let guard = self.classic_render_pipe.lock();
         guard.as_ref().and_then(|st| {
-            if st.pipe.submitted > 0 {
+            if st.pipe.submitted > 0 && st.stamp_slot.in_flight() > 0 {
                 Some((
-                    st.pipe.rgraph.gpu_va + CL_R_FS_FW_STAMP_OFF as u64,
+                    st.pipe.rgraph.gpu_va + CL_R_FS_USER_STAMP_OFF as u64,
                     st.pipe.last_target,
                     st.pipe.fs_event_id,
                 ))
@@ -922,6 +933,23 @@ impl Vm {
         }
         let prev = rp.uma_submitted.fetch_add(2, Ordering::Relaxed);
         let sub = prev + 2;
+        let init_buffer = prev == 0 || cur_rgen != prev_rgen || prev_vm != vm_id;
+        if init_buffer {
+            /* Reset uncached PB block-ring & counter before InitBM (never touch firmware-owned
+             * `pb_mgr_fw` or `uma_desc_fw` once exposed). */
+            // SAFETY: `pb_ring_fw` and `pb_counter_fw` are 16 KiB coherent DMA pages, serialized by `classic_render_pipe`.
+            unsafe {
+                let rr = core::slice::from_raw_parts_mut(rp.pb_ring_fw.cpu, 0x40);
+                rr.fill(0);
+                put_u32(rr, 0, PB_HEAP_BLOCKS);
+                put_u32(rr, 4, PB_HEAP_BLOCKS);
+                let cc = core::slice::from_raw_parts_mut(rp.pb_counter_fw.cpu, 0x40);
+                cc.fill(0);
+                put_u64(cc, 0, 1);
+            }
+            rp.pb_ring_fw.clean_range_nodsb(0, 64);
+            rp.pb_counter_fw.clean_range_nodsb(0, 64);
+        }
         // SAFETY: `uma_submitted_fw.cpu` is a 16 KiB coherent DMA page, serialized by `classic_render_pipe`.
         unsafe {
             core::ptr::write_volatile(rp.uma_submitted_fw.cpu.cast::<u64>(), sub.to_le());
@@ -939,7 +967,7 @@ impl Vm {
             pb_init_blocks: PB_HEAP_BLOCKS,
             parameter_id: rp.parameter_id,
             uma_submitted: sub,
-            init_buffer: prev == 0 || cur_rgen != prev_rgen || prev_vm != vm_id,
+            init_buffer,
             scene_cpu: sl.scene_fw.cpu,
             scene_fw: sl.scene_fw.gpu_va,
             tpc_gva: sl.tpc_gva,
@@ -1167,8 +1195,8 @@ impl Vm {
                 uma_submitted_fw,
                 pb_pages_fw,
                 _pb_blocks_fw: pb_blocks_fw,
-                _pb_ring_fw: pb_ring_fw,
-                _pb_counter_fw: pb_counter_fw,
+                pb_ring_fw,
+                pb_counter_fw,
                 pb_mgr_fw,
                 parameter_id: param_id,
                 uma_submitted: AtomicU64::new(0),

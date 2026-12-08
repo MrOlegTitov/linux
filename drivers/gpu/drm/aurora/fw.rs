@@ -625,8 +625,10 @@ pub(crate) struct Firmware {
     classic_recovery_active: AtomicBool,
     classic_last_fault_info: AtomicU64,
     classic_last_fault_addr: AtomicU64,
+    classic_last_blamed_qid: AtomicI32,
     sksm_tvb_work: AtomicU64,
     sksm_pb_token: AtomicU64,
+    sksm_pblock_cpu: [AtomicU64; MAX_QIDS as usize],
 
     #[pin]
     init_store: Mutex<Option<OwnedInitData>>,
@@ -755,8 +757,10 @@ impl Firmware {
                 classic_recovery_active: AtomicBool::new(false),
                 classic_last_fault_info: AtomicU64::new(0),
                 classic_last_fault_addr: AtomicU64::new(0),
+                classic_last_blamed_qid: AtomicI32::new(-1),
                 sksm_tvb_work: AtomicU64::new(0),
                 sksm_pb_token: AtomicU64::new(1),
+                sksm_pblock_cpu: [const { AtomicU64::new(0) }; MAX_QIDS as usize],
                 init_store <- new_mutex!(None),
                 classic_boot_graph <- new_mutex!(None),
                 classic_comp_pool <- new_mutex!(None),
@@ -1816,6 +1820,9 @@ impl Firmware {
                         if self.spec.is_classic() || tag == abi::EVENT_TAG_RESTART {
                             self.classic_last_fault_info.store(finfo, Ordering::Release);
                             self.classic_last_fault_addr.store(faddr, Ordering::Release);
+                            if tag == abi::EVENT_TAG_RESTART {
+                                self.classic_last_blamed_qid.store(w2 as i32, Ordering::Release);
+                            }
                             let w = self.classic_recovery_work.load(Ordering::Acquire)
                                 as usize as *mut shim::WorkCtx;
                             let _ = shim::work_queue(w);
@@ -1908,6 +1915,28 @@ impl Firmware {
 
         let mut tx = self.classic_tx.lock();
         let prod = tx.prod[ch] & 0xff;
+        /* Backpressure against the 256-slot submit channel ring (`AHEAD_RECORDS = 128`)
+         * so concurrent workers can never lap unconsumed firmware submit records. */
+        let mut waited = 0u32;
+        loop {
+            if !self.is_healthy() {
+                return Err(EIO);
+            }
+            // SAFETY: `st_off` lies inside `priv_cluster` (0x90000 bytes).
+            let cons = unsafe {
+                let rp = priv_cpu.add(st_off).cast::<u32>();
+                shim::flush_inval_range(rp.cast::<u8>(), 64);
+                u32::from_le(core::ptr::read_volatile(rp)) & 0xff
+            };
+            if (prod.wrapping_sub(cons) & 0xff) < 128 {
+                break;
+            }
+            if waited >= 2000 {
+                return Err(ETIMEDOUT);
+            }
+            waited += 1;
+            fsleep(Delta::from_micros(250));
+        }
         let rec_off = rg_off + ring_hdr + (prod as usize) * 0x18;
 
         // SAFETY: offsets are inside `priv_cluster` (0x90000 bytes).
@@ -3159,6 +3188,44 @@ impl Firmware {
         self.classic_recovery_active.load(Ordering::Acquire)
     }
 
+    /// Register a retained SKSM queue's 0x80-byte `PointerBlock` CPU address for `qid`
+    /// so `phase 1 -> 2` recovery can publish `recovery_target (+0x50) = producer (+0x40)`.
+    pub(crate) fn register_sksm_pblock(&self, qid: u32, pblock_cpu: usize) {
+        if qid < MAX_QIDS {
+            self.sksm_pblock_cpu[qid as usize].store(pblock_cpu as u64, Ordering::Release);
+        }
+    }
+
+    /// Clear a SKSM queue's `PointerBlock` pointer on final device teardown.
+    pub(crate) fn unregister_sksm_pblock(&self, qid: u32) {
+        if qid < MAX_QIDS {
+            self.sksm_pblock_cpu[qid as usize].store(0, Ordering::Release);
+        }
+    }
+
+    /// Copy every active SKSM queue's live `producer (+0x40)` to `recovery_target (+0x50)`
+    /// while firmware is parked in recovery `phase == 1`, before acknowledging `phase = 2`.
+    fn publish_sksm_recovery_targets(&self) {
+        let mut updated = false;
+        for slot in self.sksm_pblock_cpu.iter() {
+            let ptr = slot.load(Ordering::Acquire) as usize as *mut u8;
+            if ptr.is_null() {
+                continue;
+            }
+            shim::flush_inval_range(ptr, 0x80);
+            // SAFETY: `ptr` points to a retained 0x80-byte coherent SKSM `PointerBlock`.
+            unsafe {
+                let prod = core::ptr::read_volatile(ptr.add(0x40).cast::<u32>());
+                core::ptr::write_volatile(ptr.add(0x50).cast::<u32>(), prod);
+            }
+            shim::clean_range_nodsb(ptr, 0x80);
+            updated = true;
+        }
+        if updated {
+            shim::dsb_sy();
+        }
+    }
+
     /// Execute the firmware fault/halt recovery handshake (`1 -> 2 -> 3 -> 0`) on:
     /// - Classic 27.2 (`26B123`): `FirmwareData::phase` (`priv_cluster + 0x18000 + 0x5190`)
     /// - G17P HAL200: `PrimaryStatusB::recovery_state` (`priv_cluster + 0x340 + 0x4900`)
@@ -3169,9 +3236,11 @@ impl Firmware {
         }
         let priv_cpu = self.priv_cpu_ptr.load(Ordering::Acquire) as usize as *mut u8;
         if !priv_cpu.is_null() && self.healthy.load(Ordering::Acquire) {
-            let (gen_off, phase_off, kind): (usize, usize, &str) = if self.spec.is_classic() {
+            let is_classic = self.spec.is_classic();
+            let is_m5 = self.spec.is_m5_family();
+            let (gen_off, phase_off, kind): (usize, usize, &str) = if is_classic {
                 (0x18000 + 0x5180, 0x18000 + 0x5190, "Classic 27.2")
-            } else if self.spec.is_m5_family() {
+            } else if is_m5 {
                 (0x340 + 0x4ad0, 0x340 + 0x4ae0, "M5 HAL300")
             } else {
                 (0x340 + 0x48f0, 0x340 + 0x4900, "G17P HAL200")
@@ -3211,15 +3280,56 @@ impl Firmware {
                 let fw_gen = u64::from_le(unsafe { core::ptr::read_volatile(gen_ptr) });
                 let finfo = self.classic_last_fault_info.load(Ordering::Acquire);
                 let faddr = self.classic_last_fault_addr.load(Ordering::Acquire);
+                let blamed_qid = self.classic_last_blamed_qid.load(Ordering::Acquire);
+                let fault_asid = ((finfo >> 24) & 0x3f) as u32;
+
+                if !is_classic && !self.raw_dev.is_null() {
+                    // SAFETY: `raw_dev` is live for `Firmware` lifetime.
+                    let dev: &kernel::device::Device =
+                        unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+                    if is_m5 {
+                        // SAFETY: `status_b + 0x4aa0..0x4ac0` lies inside `priv_cluster`.
+                        let (walked, slot_w, reason, detail, slot_mask) = unsafe {
+                            let sb = priv_cpu.add(0x340 + 0x4aa0);
+                            shim::flush_inval_range(sb, 64);
+                            (
+                                u32::from_le(core::ptr::read_volatile(sb.cast::<u32>())),
+                                u32::from_le(core::ptr::read_volatile(sb.add(0x08).cast::<u32>())),
+                                u32::from_le(core::ptr::read_volatile(sb.add(0x0c).cast::<u32>())),
+                                u64::from_le(core::ptr::read_volatile(sb.add(0x10).cast::<u64>())),
+                                u64::from_le(core::ptr::read_volatile(sb.add(0x18).cast::<u64>())),
+                            )
+                        };
+                        dev_warn!(
+                            dev,
+                            "M5 HAL300 recovery gen={} blamed_qid={} asid={} reason={} walked={} slot_word={:#x} slot_mask={:#x} detail={:#x} fault_info={:#x} fault_addr={:#x}\n",
+                            fw_gen, blamed_qid, fault_asid, reason, walked, slot_w, slot_mask, detail, finfo, faddr,
+                        );
+                    } else {
+                        dev_warn!(
+                            dev,
+                            "G17P HAL200 recovery gen={} blamed_qid={} asid={} fault_info={:#x} fault_addr={:#x}\n",
+                            fw_gen, blamed_qid, fault_asid, finfo, faddr,
+                        );
+                    }
+                }
+
+                /* On SKSM (G17P HAL200 & M5 HAL300), publish PointerBlock[+0x50] = producer
+                 * on all retained queues BEFORE acknowledging phase = 2 so firmware drops
+                 * interrupted work instead of replaying it (G17P) or stalling in phase 2 (M5). */
+                if !is_classic {
+                    self.publish_sksm_recovery_targets();
+                }
 
                 /* Step 2: Complete the full firmware halt/cleanup/resume handshake
                  * (`phase 2 -> wait phase 3 -> phase 0`) BEFORE waking callers by
                  * aborting fences, so no worker can drop VMs, return pipes, or submit
                  * new work while firmware is still mid-recovery. */
                 write_phase(2);
+                let max_ack_ms: u32 = if is_classic { 500 } else { 10_000 };
                 let mut ack_ms = 0u32;
                 let mut cur = read_phase();
-                while cur != 3 && ack_ms < 500 && self.healthy.load(Ordering::Acquire) {
+                while cur != 3 && ack_ms < max_ack_ms && self.healthy.load(Ordering::Acquire) {
                     fsleep(Delta::from_millis(1));
                     ack_ms += 1;
                     cur = read_phase();
@@ -3929,6 +4039,9 @@ impl Firmware {
         if !cpri.is_null() {
             // SAFETY: reclaim `KBox<RtkitCookie>` after `apple_rtkit_free`.
             let _ = unsafe { KBox::from_raw(cpri) };
+        }
+        for slot in self.sksm_pblock_cpu.iter() {
+            slot.store(0, Ordering::Release);
         }
         {
             let mut cg = self.sksm_comp_graphs.lock();
