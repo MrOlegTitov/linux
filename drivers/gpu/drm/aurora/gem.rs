@@ -78,10 +78,12 @@ impl gem::DriverObject for AuroraGemData {
     }
 
     fn close(
-        obj: &<Self::Driver as kernel::drm::Driver>::Object,
-        file: &gem::DriverFile<Self>,
+        _obj: &<Self::Driver as kernel::drm::Driver>::Object,
+        _file: &gem::DriverFile<Self>,
     ) {
-        file.inner().unbind_bo_all_vms(obj.as_raw(), obj.owner_vm_id);
+        /* VM mappings hold an `ARef<AuroraBo>` and remain valid until explicit
+         * `VM_BIND(UNMAP)` or `VM_DESTROY`, so closing a GEM handle never rips
+         * live PTEs out from under in-flight GPU work. */
     }
 }
 

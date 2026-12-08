@@ -28,7 +28,7 @@ use crate::cmd::{
     SKSM_PB_FIRST_SCENE, SKSM_PB_SCENES,
 };
 use crate::driver::AuroraDrmDevice;
-use crate::fence::StampSlot;
+use crate::fence::{StampSlot, TimestampWrite};
 use crate::file::AuroraFile;
 use crate::fw::{
     ClassicCompPipe, Firmware, FwObj, CL_FW_STAMP_OFF, CL_NOTIFIER_OFF, CL_QINFO_OFF,
@@ -709,13 +709,13 @@ impl SksmRenderGraph {
             let (tvb_blocks, tvb_blk_bytes, tvb_stride): (usize, usize, u64) = if is_m5 {
                 (16, 0x80000, 0x88000)
             } else {
-                (24, 0x20000, 0x28000)
+                (48, 0x20000, 0x28000)
             };
             let tvb_total = tvb_blocks * tvb_blk_bytes;
             let tvb_bo = gem::create_internal_bo(ddev, tvb_total, false)?;
             let tvb_pages = gem::bo_dma_pages(&tvb_bo, bound_dev, 0, tvb_total as u64, false)?;
             let pages_per_tvb_blk = tvb_blk_bytes / PAGE_SIZE;
-            let mut block_gvas = [0u64; 24];
+            let mut block_gvas = [0u64; 48];
             for i in 0..tvb_blocks {
                 let bva = tvb_gva + (i as u64) * tvb_stride;
                 block_gvas[i] = bva;
@@ -1336,6 +1336,32 @@ impl Queue {
         Ok(q)
     }
 
+    fn resolve_timestamps(
+        &self,
+        cmd: &ring::DecodedCmd,
+        is_compute: bool,
+    ) -> Result<Option<KVec<TimestampWrite>>> {
+        if !cmd.has_timestamps {
+            return Ok(None);
+        }
+        let ts = &cmd.timestamps;
+        let vas: [u64; 4] = if is_compute {
+            [ts.compute_start_va, ts.compute_end_va, 0, 0]
+        } else {
+            [ts.ta_start_va, ts.ta_end_va, ts.frag_start_va, ts.frag_end_va]
+        };
+        let mut out: KVec<TimestampWrite> = KVec::new();
+        for &va in vas.iter() {
+            if va == 0 {
+                continue;
+            }
+            if let Some((bo, off)) = self.vm.lookup_bo_at_va(va) {
+                out.push(TimestampWrite::new(bo, off)?, GFP_KERNEL)?;
+            }
+        }
+        if out.is_empty() { Ok(None) } else { Ok(Some(out)) }
+    }
+
     #[inline]
     fn wait_timeout_ms(&self) -> u32 {
         let base = crate::module_parameters::hang_timeout_ms.value().clamp(500, 60_000);
@@ -1359,8 +1385,13 @@ impl Queue {
         if in_syncs.len() > MAX_IN_SYNCS || out_syncs.len() > MAX_OUT_SYNCS {
             return Err(EINVAL);
         }
+        self.stamp_slot.drain_retired_timestamps();
+        self.render_stamp_slot.drain_retired_timestamps();
         if !self.fw.is_healthy() {
             return Err(ENODEV);
+        }
+        if self.vm.is_faulted() {
+            return Err(EIO);
         }
 
         /* Phase 1: Look up and validate all input & output syncobjs upfront
@@ -1562,8 +1593,8 @@ impl Queue {
                     {
                         return Err(E2BIG);
                     }
-                    let rslot_arc = self.vm.ensure_classic_render_pipe(&self.fw)?;
-                    self.vm.ensure_classic_render_pool_ready(ddev, &self.fw)?;
+                    let (rslot_arc, pair_id) = self.vm.ensure_classic_render_pipe(&self.fw)?;
+                    self.vm.ensure_classic_render_pool_ready(ddev, &self.fw, pair_id)?;
                     classic_ren_slot = Some(rslot_arc);
                 }
             }
@@ -1643,7 +1674,9 @@ impl Queue {
                         &self.stamp_slot,
                     )?);
                 }
-                let (fence, stamp_val) = self.stamp_slot.push(cmd.seq, true)?;
+                let ts_writes = self.resolve_timestamps(cmd, true)?;
+                let (fence, stamp_val) =
+                    self.stamp_slot.push_full(cmd.seq, true, core::ptr::null_mut(), ts_writes)?;
                 if self.spec.is_classic() {
                     let pool = classic_comp_pool.ok_or(ENODEV)?;
                     let prior_render_bar = if cmd.compute.prior_render != 0 {
@@ -1818,14 +1851,14 @@ impl Queue {
                                 u32::MAX,
                                 scheduler_va,
                                 qos_slot,
-                                !reconfig,
+                                true,
                                 1,
                                 0,
                                 u64::MAX,
                                 u32::MAX,
                                 u32::MAX,
                                 None,
-                                false,
+                                true,
                             );
                         }
                         sc.records.clean_range(0, 0xc0);
@@ -1975,14 +2008,14 @@ impl Queue {
                                 sc.fl_slot,
                                 scheduler_va,
                                 qos_slot,
-                                is_first,
+                                is_first || emit_cfg,
                                 1,
                                 0,
                                 u64::MAX,
                                 u32::MAX,
                                 u32::MAX,
                                 if is_m5 && is_first { Some(prev_ts) } else { None },
-                                is_first,
+                                is_first || emit_cfg,
                             );
                         }
                         if is_m5 {
@@ -2115,11 +2148,14 @@ impl Queue {
                         None
                     }
                 });
+                let ts_writes = self.resolve_timestamps(cmd, false)?;
                 let mut rp_guard = self.vm.classic_render_pipe.lock();
                 let st = (*rp_guard).as_mut().ok_or(ENODEV)?;
+                st.stamp_slot.drain_retired_timestamps();
                 let acq = self.vm.next_classic_render_acquire()?;
                 let geo = ClassicGeometry::new(&cmd.render, acq.heap_gva, self.num_clusters, self.spec.gpu_gen);
-                let (fence, stamp_val) = st.stamp_slot.push_with_progress(cmd.seq, false, g.progress_vmap_ptr)?;
+                let (fence, stamp_val) =
+                    st.stamp_slot.push_full(cmd.seq, false, g.progress_vmap_ptr, ts_writes)?;
                 let pipe: &mut crate::fw::ClassicRenderPipe = &mut *st.pipe;
                 let rg = &pipe.rgraph;
                 let rw = &pipe.rwork;
@@ -2422,7 +2458,13 @@ impl Queue {
                         &self.render_stamp_slot,
                     )?);
                 }
-                let (fence, stamp_val) = self.render_stamp_slot.push(cmd.seq, false)?;
+                let ts_writes = self.resolve_timestamps(cmd, false)?;
+                let (fence, stamp_val) = self.render_stamp_slot.push_full(
+                    cmd.seq,
+                    false,
+                    core::ptr::null_mut(),
+                    ts_writes,
+                )?;
                 let sr: &mut SksmRenderGraph = &mut **g.sksm_render.as_mut().ok_or(ENODEV)?;
                 let is_m5 = sr.is_m5;
                 let prio: u8 = 2;
@@ -2433,8 +2475,9 @@ impl Queue {
                 let kick_record_va = sr.ctx_state.gpu_va + 0x4000;
                 let pb_va = sr.pb_graph.gpu_va;
 
-                /* M5 cold-install render pair once before first render kick */
-                if is_m5 && !sr.m5_installed {
+                /* M5 cold-install (or cross-ASID reconfig on recycled graph) before render kick */
+                if is_m5 && (!sr.m5_installed || sr.needs_reconfig) {
+                    let reconfig = sr.m5_installed;
                     let ta_cfg_va = sr.records.gpu_va;
                     let fs_cfg_va = sr.records.gpu_va + 0x100;
                     let seed_ts = self.fw.qid_last_ts(sr.ta_qid);
@@ -2447,7 +2490,7 @@ impl Queue {
                             sr.ta_kick_gva,
                             sr.ta_kick_ring.gpu_va,
                             sr.ta_qid,
-                            true,
+                            !reconfig,
                             prio,
                             0, /* TA */
                             policy,
@@ -2472,7 +2515,7 @@ impl Queue {
                             sr.fs_kick_gva,
                             sr.fs_kick_ring.gpu_va,
                             sr.fs_qid,
-                            true,
+                            !reconfig,
                             prio,
                             1, /* FS */
                             policy,
@@ -2501,11 +2544,11 @@ impl Queue {
                         sr.fs_qva,
                         sr.fs_qid,
                         sr.fs_item_prod as u16,
-                        true,
+                        !reconfig,
                         sr.ta_qva,
                         sr.ta_qid,
                         sr.ta_item_prod as u16,
-                        true,
+                        !reconfig,
                     )?;
                     self.fw.ring_sksm_mailbox_doorbell(2, prio)?;
                     let (t_ta, t_fs) = (sr.ta_item_prod, sr.fs_item_prod);
@@ -2522,6 +2565,7 @@ impl Queue {
                         return Err(ETIMEDOUT);
                     }
                     sr.m5_installed = true;
+                    sr.needs_reconfig = false;
                 }
 
                 let ordinal = sr.submitted;
@@ -2747,14 +2791,14 @@ impl Queue {
                             sr.fl_slot,
                             scheduler_va,
                             qos_slot,
-                            is_first,
+                            true,
                             1,
                             pb_va,
                             1,
                             sr.pb_slot,
                             sr.fs_qid,
                             Some(prev_seed),
-                            is_first,
+                            true,
                         );
                         let fs_cfg = core::slice::from_raw_parts_mut(rbase.add(0x100), 0xc0);
                         cmd::encode_sksm_queue_config(
@@ -2772,14 +2816,14 @@ impl Queue {
                             sr.fl_slot,
                             scheduler_va,
                             qos_slot,
-                            is_first,
+                            true,
                             1,
                             0,
                             u64::MAX,
                             u32::MAX,
                             u32::MAX,
                             Some(prev_seed),
-                            is_first,
+                            true,
                         );
                     }
                     if is_m5 {
@@ -3194,6 +3238,7 @@ impl PinnedDrop for Queue {
         if self.spec.is_classic() {
             self.vm.detach_classic_render_progress(prog_ptr);
         }
+        let mut keep_qid_quarantined = false;
         if let Some(mut pipe) = comp_pipe {
             // SAFETY: offsets lie within `fw_scratch` (`CL_PIPE_SCRATCH_BYTES` = 0x5000).
             unsafe {
@@ -3209,9 +3254,14 @@ impl PinnedDrop for Queue {
             self.fw.return_classic_comp_pipe(pipe);
         } else {
             if let Some(mut sc) = sksm_comp {
-                if sc.submitted > 0 && self.fw.is_healthy() {
-                    for _ in 0..200 {
-                        if sc.read_item_done() == sc.item_prod || !self.fw.is_healthy() {
+                let mut drained = sc.submitted == 0;
+                if !drained && self.fw.is_healthy() {
+                    for _ in 0..4000 {
+                        if sc.read_item_done() == sc.item_prod {
+                            drained = true;
+                            break;
+                        }
+                        if !self.fw.is_healthy() {
                             break;
                         }
                         fsleep(Delta::from_micros(50));
@@ -3220,8 +3270,11 @@ impl PinnedDrop for Queue {
                 self.fw.unregister_slot(self.qid);
                 self.stamp_slot.detach_pages();
                 sc.stamp_base = self.stamp_slot.current_stamp();
-                if self.fw.is_healthy() {
+                if self.fw.is_healthy() && drained {
                     self.fw.return_sksm_comp_graph(sc);
+                } else if self.fw.is_healthy() {
+                    keep_qid_quarantined = true;
+                    self.fw.quarantine_sksm_comp_graph(sc);
                 } else {
                     drop(sc);
                 }
@@ -3230,32 +3283,45 @@ impl PinnedDrop for Queue {
                 self.stamp_slot.detach_pages();
             }
             if let Some(mut sr) = sksm_rend {
-                if sr.submitted > 0 && self.fw.is_healthy() {
-                    for _ in 0..200 {
+                let mut drained = sr.submitted == 0;
+                if !drained && self.fw.is_healthy() {
+                    for _ in 0..4000 {
                         let (d_ta, d_fs) = sr.read_pair_done();
-                        if (d_ta == sr.ta_item_prod && d_fs == sr.fs_item_prod)
-                            || !self.fw.is_healthy()
-                        {
+                        if d_ta == sr.ta_item_prod && d_fs == sr.fs_item_prod {
+                            drained = true;
+                            break;
+                        }
+                        if !self.fw.is_healthy() {
                             break;
                         }
                         fsleep(Delta::from_micros(50));
                     }
                 }
                 self.fw.unregister_slot(sr.fs_qid);
+                self.stamp_slot.drain_retired_timestamps();
+                self.render_stamp_slot.drain_retired_timestamps();
                 self.render_stamp_slot.detach_pages();
                 sr.stamp_base = self.render_stamp_slot.current_stamp();
                 let slot_id = sr.slot_id;
-                if self.fw.is_healthy() {
+                if self.fw.is_healthy() && drained {
                     self.fw.return_sksm_render_graph(slot_id, Some(sr));
+                } else if self.fw.is_healthy() {
+                    /* Never return an undrained SKSM render graph to the reusable pool:
+                     * its firmware `pb_slot` may still be bound to the old VM. */
+                    self.fw.quarantine_sksm_render_graph(slot_id, sr);
                 } else {
                     drop(sr);
                     self.fw.return_sksm_render_graph(slot_id, None);
                 }
             }
         }
+        self.stamp_slot.drain_retired_timestamps();
+        self.render_stamp_slot.drain_retired_timestamps();
         self.render_stamp_slot.detach_pages();
         crate::shim::vma_revoke(self.progress_bo.as_raw(), self.owner_file);
         crate::shim::vma_revoke(self.ring_bo.as_raw(), self.owner_file);
-        self.fw.free_qid(self.qid);
+        if !keep_qid_quarantined {
+            self.fw.free_qid(self.qid);
+        }
     }
 }

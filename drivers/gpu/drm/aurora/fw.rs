@@ -103,10 +103,28 @@ pub(crate) struct ClassicRenderPipe {
     pub(crate) registered: bool,
 }
 
+pub(crate) const CLASSIC_RENDER_MAX_PAIRS: usize = 8;
+pub(crate) const CLASSIC_COMP_MAX_PIPES: usize = 16;
+
 struct ClassicRenderPipePool {
     in_use: u16,
     next_hint: u32,
-    pipes: [Option<KBox<ClassicRenderPipe>>; 16],
+    pipes: [Option<KBox<ClassicRenderPipe>>; CLASSIC_RENDER_MAX_PAIRS],
+}
+
+#[derive(Copy, Clone, Default)]
+struct TvbGrowReq {
+    vm_slot: i32,
+    buffer_slot: u32,
+    counter: u32,
+    subpipe: u32,
+    halt_count: u64,
+}
+
+struct TvbGrowQueue {
+    ring: [TvbGrowReq; 32],
+    head: usize,
+    tail: usize,
 }
 
 struct SksmRenderGraphPool {
@@ -336,6 +354,15 @@ unsafe extern "C" fn classic_recovery_work_cb(ctx: *mut c_void) {
     // SAFETY: `ctx` is `&Firmware` and `shutdown()` cancels this work before `Firmware` drops.
     let fw = unsafe { &*(ctx.cast::<Firmware>()) };
     fw.run_classic_recovery();
+}
+
+unsafe extern "C" fn sksm_tvb_work_cb(ctx: *mut c_void) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: `ctx` is `&Firmware` and `shutdown()` cancels this work before `Firmware` drops.
+    let fw = unsafe { &*(ctx.cast::<Firmware>()) };
+    fw.run_sksm_tvb_grow();
 }
 
 unsafe extern "C" fn rtkit_crashed_cb(
@@ -596,6 +623,9 @@ pub(crate) struct Firmware {
     completions_total: AtomicU64,
     classic_recovery_work: AtomicU64,
     classic_recovery_active: AtomicBool,
+    classic_last_fault_info: AtomicU64,
+    classic_last_fault_addr: AtomicU64,
+    sksm_tvb_work: AtomicU64,
 
     #[pin]
     init_store: Mutex<Option<OwnedInitData>>,
@@ -604,13 +634,21 @@ pub(crate) struct Firmware {
     #[pin]
     classic_retired_uma: Mutex<[Option<KVec<FwObj>>; 64]>,
     #[pin]
-    classic_comp_pipes: Mutex<[Option<KBox<ClassicCompPipe>>; 32]>,
+    classic_comp_uma_bitmap: SpinLockIrq<u32>,
+    #[pin]
+    classic_comp_pipes: Mutex<[Option<KBox<ClassicCompPipe>>; CLASSIC_COMP_MAX_PIPES]>,
     #[pin]
     classic_render_pipes: Mutex<ClassicRenderPipePool>,
     #[pin]
     sksm_comp_graphs: Mutex<[Option<KBox<crate::queue::SksmComputeGraph>>; 32]>,
     #[pin]
     sksm_render_graphs: Mutex<SksmRenderGraphPool>,
+    #[pin]
+    quarantined_sksm_comp: Mutex<KVec<KBox<crate::queue::SksmComputeGraph>>>,
+    #[pin]
+    quarantined_sksm_render: Mutex<KVec<KBox<crate::queue::SksmRenderGraph>>>,
+    #[pin]
+    sksm_tvb_queue: SpinLockIrq<TvbGrowQueue>,
     #[pin]
     classic_tx: Mutex<ClassicTxState>,
     #[pin]
@@ -716,20 +754,37 @@ impl Firmware {
                 completions_total: AtomicU64::new(0),
                 classic_recovery_work: AtomicU64::new(0),
                 classic_recovery_active: AtomicBool::new(false),
+                classic_last_fault_info: AtomicU64::new(0),
+                classic_last_fault_addr: AtomicU64::new(0),
+                sksm_tvb_work: AtomicU64::new(0),
                 init_store <- new_mutex!(None),
                 classic_boot_graph <- new_mutex!(None),
                 classic_retired_uma <- new_mutex!([const { None }; 64]),
-                classic_comp_pipes <- new_mutex!([const { None }; 32]),
+                classic_comp_uma_bitmap <- new_spinlock_irq!(0u32),
+                classic_comp_pipes <- new_mutex!([const { None }; CLASSIC_COMP_MAX_PIPES]),
                 classic_render_pipes <- new_mutex!(ClassicRenderPipePool {
                     in_use: 0,
                     next_hint: 0,
-                    pipes: [const { None }; 16],
+                    pipes: [const { None }; CLASSIC_RENDER_MAX_PAIRS],
                 }),
                 sksm_comp_graphs <- new_mutex!([const { None }; 32]),
                 sksm_render_graphs <- new_mutex!(SksmRenderGraphPool {
                     in_use: 0,
                     next_hint: 0,
                     graphs: [const { None }; 16],
+                }),
+                quarantined_sksm_comp <- new_mutex!(KVec::new()),
+                quarantined_sksm_render <- new_mutex!(KVec::new()),
+                sksm_tvb_queue <- new_spinlock_irq!(TvbGrowQueue {
+                    ring: [TvbGrowReq {
+                        vm_slot: 0,
+                        buffer_slot: 0,
+                        counter: 0,
+                        subpipe: 0,
+                        halt_count: 0,
+                    }; 32],
+                    head: 0,
+                    tail: 0,
                 }),
                 classic_tx <- new_mutex!(ClassicTxState {
                     prod: [0; 12],
@@ -767,6 +822,12 @@ impl Firmware {
                 .store(w as usize as u64, Ordering::Release);
             fw.boot_classic(topo, opp, asc)?;
         } else {
+            let w = shim::work_alloc(
+                sksm_tvb_work_cb,
+                Arc::as_ptr(&fw) as *const Firmware as *mut c_void,
+            );
+            fw.sksm_tvb_work
+                .store(w as usize as u64, Ordering::Release);
             fw.boot_sksm(topo, opp, asc)?;
         }
 
@@ -1704,6 +1765,31 @@ impl Firmware {
                             self.retire_qid_hardirq(ev, gpu_ts);
                         }
                     }
+                } else if !self.spec.is_classic() && tag == abi::EVENT_TAG_TVB_GROW {
+                    let w0 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[0]));
+                    let w1 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[1]));
+                    let w2 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[2]));
+                    let w3 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[3]));
+                    let w4 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[4]));
+                    let w5 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[5]));
+                    let req = TvbGrowReq {
+                        vm_slot: w0 as i32,
+                        buffer_slot: w1,
+                        counter: w2,
+                        subpipe: w3,
+                        halt_count: (w4 as u64) | ((w5 as u64) << 32),
+                    };
+                    {
+                        let mut q = self.sksm_tvb_queue.lock();
+                        let next_head = (q.head + 1) & 31;
+                        if next_head != q.tail {
+                            let idx = q.head;
+                            q.ring[idx] = req;
+                            q.head = next_head;
+                        }
+                    }
+                    let w = self.sksm_tvb_work.load(Ordering::Acquire) as usize as *mut shim::WorkCtx;
+                    let _ = shim::work_queue(w);
                 } else {
                     let w0 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[0]));
                     let w1 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[1]));
@@ -1728,7 +1814,13 @@ impl Firmware {
                     }
                     if tag == abi::EVENT_TAG_FAULT || tag == abi::EVENT_TAG_RESTART {
                         self.fault_count.fetch_add(1, Ordering::Relaxed);
-                        if tag == abi::EVENT_TAG_FAULT && w2 < MAX_QIDS {
+                        if self.spec.is_classic() {
+                            self.classic_last_fault_info.store(finfo, Ordering::Release);
+                            self.classic_last_fault_addr.store(faddr, Ordering::Release);
+                            let w = self.classic_recovery_work.load(Ordering::Acquire)
+                                as usize as *mut shim::WorkCtx;
+                            let _ = shim::work_queue(w);
+                        } else if tag == abi::EVENT_TAG_FAULT && w2 < MAX_QIDS {
                             let entry = self.slots.lock()[w2 as usize].clone();
                             if let Some((slot, _)) = entry {
                                 slot.note_fault_hardirq(
@@ -1738,15 +1830,8 @@ impl Firmware {
                                     ((finfo >> 8) & 0xffff_ffff) as u32,
                                     self.reset_generation(),
                                 );
-                                if !self.spec.is_classic() {
-                                    slot.retire_hardirq((w3 / 0x100) as u64, gpu_ts, &self.completions_total);
-                                }
+                                slot.retire_hardirq((w3 / 0x100) as u64, gpu_ts, &self.completions_total);
                             }
-                        }
-                        if self.spec.is_classic() {
-                            let w = self.classic_recovery_work.load(Ordering::Acquire)
-                                as usize as *mut shim::WorkCtx;
-                            let _ = shim::work_queue(w);
                         }
                     }
                 }
@@ -2866,6 +2951,113 @@ impl Firmware {
         Ok(obj)
     }
 
+    /// Drain queued SKSM `EVENT_TAG_TVB_GROW` requests and reply `grew = 0` on
+    /// Primary DevCtl so firmware cleanly performs a partial render instead of
+    /// stalling TA forever waiting for host growth.
+    fn run_sksm_tvb_grow(&self) {
+        if !self.is_healthy() {
+            return;
+        }
+        let rtk = self.rtk_pri.load(Ordering::Acquire) as *mut bindings::apple_rtkit;
+        let pol_cpu = self.sksm_policy_cpu.load(Ordering::Acquire) as usize as *mut u8;
+        if rtk.is_null() {
+            return;
+        }
+        let (ctrl_st, ring) = {
+            let store = self.init_store.lock();
+            match store.as_ref() {
+                Some(owned) => (owned.data.pri_ctrl_state, owned.data.pri_devctl_ring),
+                None => return,
+            }
+        };
+        if ctrl_st.is_null() || ring.is_null() {
+            return;
+        }
+
+        loop {
+            if !self.is_healthy() {
+                break;
+            }
+            let req = {
+                let mut q = self.sksm_tvb_queue.lock();
+                if q.head == q.tail {
+                    break;
+                }
+                let idx = q.tail;
+                q.tail = (q.tail + 1) & 31;
+                q.ring[idx]
+            };
+
+            {
+                let mut tx = self.sksm_tx.lock();
+                let prod = tx.devctl_prod & 0xff;
+                // SAFETY: `ring` has 256 0x40-byte `FwDevctlRec` slots.
+                unsafe {
+                    let rec = ring.add(prod as usize).cast::<u8>();
+                    let slice = core::slice::from_raw_parts_mut(rec, core::mem::size_of::<FwDevctlRec>());
+                    slice.fill(0);
+                    put_u32(slice, 0x00, abi::DEVCTL_TVB_GROW_REPLY);
+                    put_u32(slice, 0x04, 0); /* grew = 0 -> clean partial render */
+                    put_u32(slice, 0x08, req.buffer_slot);
+                    put_u32(slice, 0x0c, req.vm_slot as u32);
+                    put_u32(slice, 0x10, req.counter);
+                    put_u32(slice, 0x14, req.subpipe);
+                    put_u64(slice, 0x18, req.halt_count);
+                    shim::clean_range(rec, core::mem::size_of::<FwDevctlRec>());
+
+                    /* `TvbGrowReply` (0x08) counts toward `POWER_ASSERT_TALLY`. */
+                    if !pol_cpu.is_null() {
+                        let tally_off: usize = if self.spec.is_m5_family() { 0x1c99 } else { 0x0e51 };
+                        let p = pol_cpu.add(tally_off);
+                        let mut raw = [0u8; 4];
+                        core::ptr::copy_nonoverlapping(p, raw.as_mut_ptr(), 4);
+                        let nv = u32::from_le_bytes(raw).wrapping_add(1).to_le_bytes();
+                        core::ptr::copy_nonoverlapping(nv.as_ptr(), p, 4);
+                        shim::clean_range(pol_cpu.add(tally_off & !63), 128);
+                    }
+                    shim::dsb_sy();
+
+                    let next = (prod + 1) & 0xff;
+                    tx.devctl_prod = next;
+                    core::ptr::write_volatile(&raw mut (*ctrl_st).producer, next.to_le());
+                    shim::clean_range(ctrl_st.cast::<u8>(), core::mem::size_of::<FwRingState>());
+                    shim::dsb_sy();
+                }
+            }
+
+            // SAFETY: `rtk` is live.
+            let _ = unsafe {
+                bindings::apple_rtkit_send_message(
+                    rtk,
+                    regs::EP_DOORBELL,
+                    CLASSIC_DEVCTL_DB,
+                    core::ptr::null_mut(),
+                    false,
+                )
+            };
+        }
+    }
+
+    /// Allocate a mutually-exclusive Classic 27.2 Compute UMA slot (`1..=32`).
+    pub(crate) fn alloc_classic_comp_uma_slot(&self) -> Result<u32> {
+        let mut bm = self.classic_comp_uma_bitmap.lock();
+        let free = !*bm;
+        if free == 0 {
+            return Err(ENOSPC);
+        }
+        let bit = free.trailing_zeros();
+        *bm |= 1u32 << bit;
+        Ok(1 + bit)
+    }
+
+    /// Release a Classic 27.2 Compute UMA slot (`1..=32`) after VM teardown.
+    pub(crate) fn free_classic_comp_uma_slot(&self, slot: u32) {
+        if (1..=32).contains(&slot) {
+            let mut bm = self.classic_comp_uma_bitmap.lock();
+            *bm &= !(1u32 << (slot - 1));
+        }
+    }
+
     /// Retain a retired VM's Classic 27.2 UMA/PB descriptor `FwObj`s per hardware slot
     /// so firmware never dereferences an unmapped `uma_mgr`/`pb_mgr` pointer until a
     /// subsequent VM has published and retired in the same hardware slot.
@@ -2921,15 +3113,27 @@ impl Firmware {
                 // SAFETY: `gen_ptr` is within live `priv_cluster`.
                 let fw_gen = u64::from_le(unsafe { core::ptr::read_volatile(gen_ptr) });
 
-                /* Abort pending Classic slots so waiting callers wake with -EIO immediately. */
+                /* Mark only in-flight Classic slots faulted and abort pending fences so callers wake promptly. */
+                let finfo = self.classic_last_fault_info.load(Ordering::Acquire);
+                let faddr = self.classic_last_fault_addr.load(Ordering::Acquire);
+                let rgen = self.reset_generation();
                 let mut active: KVec<Arc<StampSlot>> = KVec::new();
                 {
                     let slots = self.slots.lock();
                     for ent in slots.iter().flatten() {
-                        let _ = active.push(ent.0.clone(), GFP_ATOMIC);
+                        if ent.0.in_flight() > 0 {
+                            let _ = active.push(ent.0.clone(), GFP_ATOMIC);
+                        }
                     }
                 }
                 for slot in active.iter() {
+                    slot.note_fault_hardirq(
+                        kernel::uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT,
+                        faddr,
+                        (finfo & 0xff) as u32,
+                        ((finfo >> 8) & 0xffff_ffff) as u32,
+                        rgen,
+                    );
                     slot.abort_all(EIO);
                 }
 
@@ -2973,11 +3177,11 @@ impl Firmware {
         self.classic_recovery_active.store(false, Ordering::Release);
     }
 
-    /// Check out a device-lifetime Classic 27.2 Compute pipe for `qid` (`0..32`).
+    /// Check out a device-lifetime Classic 27.2 Compute pipe for `qid` (`0..16`, events `15..=30`).
     /// Recycled pipes return with ZERO DMA allocation and ZERO TLBI, keeping their
     /// firmware-registered `qinfo` VA, ring `head`, and monotonic `stamp_base` intact.
     pub(crate) fn checkout_classic_comp_pipe(&self, qid: u32) -> Result<KBox<ClassicCompPipe>> {
-        if qid >= 32 {
+        if (qid as usize) >= CLASSIC_COMP_MAX_PIPES {
             return Err(EINVAL);
         }
         if let Some(pipe) = self.classic_comp_pipes.lock()[qid as usize].take() {
@@ -2985,7 +3189,7 @@ impl Firmware {
         }
 
         let is_g15_abi = self.spec.is_classic_g15();
-        let event_id = 16 + qid;
+        let event_id = 15 + qid;
         let work_gva = 0x70_0010_0000 + (qid as u64) * (CL_WORK_TOTAL_BYTES as u64);
         let fw_scratch = self.alloc_fw_obj_nosync(CL_PIPE_SCRATCH_BYTES, true)?;
         let work_obj = self.alloc_fw_obj_with_lower_nosync(CL_WORK_TOTAL_BYTES, work_gva)?;
@@ -3049,22 +3253,24 @@ impl Firmware {
     /// Return an idle Classic 27.2 Compute pipe to the device-lifetime pool without freeing it.
     pub(crate) fn return_classic_comp_pipe(&self, pipe: KBox<ClassicCompPipe>) {
         let qid = pipe.qid as usize;
-        if qid < 32 {
+        if qid < CLASSIC_COMP_MAX_PIPES {
             self.classic_comp_pipes.lock()[qid] = Some(pipe);
         }
     }
 
-    /// Check out a device-lifetime Classic 27.2 Render `(TA, FS)` pipe pair (max 16 active VMs).
+    /// Check out a device-lifetime Classic 27.2 Render `(TA, FS)` pipe pair (max 8 active VMs;
+    /// firmware events `0x70..=0x7f` fill bits `16..31` of event word 3).
     pub(crate) fn checkout_classic_render_pipe(&self) -> Result<KBox<ClassicRenderPipe>> {
         let (pair_id, existing) = {
             let mut pool = self.classic_render_pipes.lock();
             let mut chosen: Option<u32> = None;
-            let start = pool.next_hint % 16;
-            for step in 0..16u32 {
-                let id = (start + step) % 16;
+            let cap = CLASSIC_RENDER_MAX_PAIRS as u32;
+            let start = pool.next_hint % cap;
+            for step in 0..cap {
+                let id = (start + step) % cap;
                 if (pool.in_use & (1u16 << id)) == 0 {
                     pool.in_use |= 1u16 << id;
-                    pool.next_hint = (id + 1) % 16;
+                    pool.next_hint = (id + 1) % cap;
                     chosen = Some(id);
                     break;
                 }
@@ -3080,8 +3286,8 @@ impl Firmware {
 
         let init_res: Result<KBox<ClassicRenderPipe>> = (|| {
             let is_g15_abi = self.spec.is_classic_g15();
-            let ta_event_id = 64 + 2 * pair_id;
-            let fs_event_id = 65 + 2 * pair_id;
+            let ta_event_id = 0x70 + 2 * pair_id;
+            let fs_event_id = 0x71 + 2 * pair_id;
             let rgraph = self.alloc_fw_obj_nosync(CL_R_GRAPH_BYTES, true)?;
             let rwork_gva = 0x70_0200_0000 + (pair_id as u64) * (CL_R_WORK_TOTAL_BYTES as u64);
             let rwork = self.alloc_fw_obj_with_lower_nosync(CL_R_WORK_TOTAL_BYTES, rwork_gva)?;
@@ -3170,7 +3376,7 @@ impl Firmware {
     /// Return an idle Classic 27.2 Render pipe pair to the device-lifetime pool without freeing it.
     pub(crate) fn return_classic_render_pipe(&self, pipe: KBox<ClassicRenderPipe>) {
         let id = pipe.pair_id as usize;
-        if id < 16 {
+        if id < CLASSIC_RENDER_MAX_PAIRS {
             let mut pool = self.classic_render_pipes.lock();
             pool.pipes[id] = Some(pipe);
             pool.in_use &= !(1u16 << id);
@@ -3232,6 +3438,22 @@ impl Firmware {
             }
             pool.in_use &= !(1u16 << id);
         }
+    }
+
+    /// Quarantine an undrained SKSM Render graph until device shutdown so its firmware
+    /// `pb_slot` is never rebound to another VM and its DMA objects stay mapped.
+    pub(crate) fn quarantine_sksm_render_graph(
+        &self,
+        _slot_id: u32,
+        g: KBox<crate::queue::SksmRenderGraph>,
+    ) {
+        let _ = self.quarantined_sksm_render.lock().push(g, GFP_KERNEL);
+    }
+
+    /// Quarantine an undrained SKSM Compute graph until device shutdown so its QID
+    /// and DMA objects are never reused while firmware may still reference them.
+    pub(crate) fn quarantine_sksm_comp_graph(&self, g: KBox<crate::queue::SksmComputeGraph>) {
+        let _ = self.quarantined_sksm_comp.lock().push(g, GFP_KERNEL);
     }
 
     /// Drain a Classic 27.2 `qstate` (and optional completion stamp) before returning its pipe.
@@ -3306,7 +3528,7 @@ impl Firmware {
     pub(crate) fn alloc_qid(&self) -> Result<u32> {
         let mut g = self.qids.lock();
         let floor: u32 = if self.spec.is_classic() { 0 } else { 32 };
-        let limit: u32 = if self.spec.is_classic() { 32 } else { 64 };
+        let limit: u32 = if self.spec.is_classic() { CLASSIC_COMP_MAX_PIPES as u32 } else { 64 };
         let span = limit - floor;
         let start = g.next_comp.clamp(floor, limit - 1);
         for step in 0..span {
@@ -3455,6 +3677,8 @@ impl Firmware {
         let was_healthy = self.healthy.swap(false, Ordering::AcqRel);
         let work = self.classic_recovery_work.swap(0, Ordering::AcqRel) as usize as *mut shim::WorkCtx;
         shim::work_destroy(work);
+        let tvb_work = self.sksm_tvb_work.swap(0, Ordering::AcqRel) as usize as *mut shim::WorkCtx;
+        shim::work_destroy(tvb_work);
         self.abort_all_slots(ENODEV);
         if self.m5_gating_held.swap(false, Ordering::AcqRel)
             && !self.sgx_base.is_null()
@@ -3614,6 +3838,8 @@ impl Firmware {
             }
             rg.in_use = 0;
         }
+        self.quarantined_sksm_comp.lock().clear();
+        self.quarantined_sksm_render.lock().clear();
         {
             let mut ru = self.classic_retired_uma.lock();
             for slot in ru.iter_mut() {

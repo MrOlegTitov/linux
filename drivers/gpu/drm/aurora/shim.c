@@ -76,6 +76,8 @@ void aurora_shim_fw_free(void *handle);
 void *aurora_shim_work_alloc(void (*fn)(void *), void *ctx);
 bool aurora_shim_work_queue(void *work_ctx);
 void aurora_shim_work_destroy(void *work_ctx);
+void *aurora_shim_gem_vmap(struct drm_gem_object *obj, void **cookie_out);
+void aurora_shim_gem_vunmap(struct drm_gem_object *obj, void *cookie);
 void aurora_shim_clean_range(const void *addr, size_t len);
 void aurora_shim_clean_range_nodsb(const void *addr, size_t len);
 void aurora_shim_flush_inval_range(const void *addr, size_t len);
@@ -494,23 +496,13 @@ void *aurora_shim_fw_alloc(struct device *dev, size_t size, u64 *pages_out,
 				m->pages[i] = NULL;
 				goto err_pages;
 			}
-			/* Evict zeroed linear-map lines before NC/WC vmap so no dirty lines alias. */
-			aurora_shim_flush_inval_range_nodsb(page_address(m->pages[i]), PAGE_SIZE);
 		} else {
 			m->dmas[i] = (dma_addr_t)page_to_phys(m->pages[i]);
 		}
 		pages_out[i] = (u64)m->dmas[i];
 		mapped = i + 1;
 	}
-	if (dev)
-		aurora_shim_dsb_sy();
 
-#ifdef CONFIG_ARM64
-	if (dev) {
-		m->cpu = vmap(m->pages, nr_pages, VM_MAP, pgprot_writecombine(PAGE_KERNEL));
-		m->vmapped = true;
-	} else
-#endif
 	if (nr_pages == 1) {
 		m->cpu = page_address(m->pages[0]);
 		m->vmapped = false;
@@ -605,6 +597,38 @@ void aurora_shim_work_destroy(void *work_ctx)
 		return;
 	cancel_work_sync(&item->work);
 	kfree(item);
+}
+
+void *aurora_shim_gem_vmap(struct drm_gem_object *obj, void **cookie_out)
+{
+	struct iosys_map *map;
+	int ret;
+
+	if (!obj || !cookie_out)
+		return NULL;
+	map = kzalloc(sizeof(*map), GFP_KERNEL);
+	if (!map)
+		return NULL;
+	ret = drm_gem_vmap(obj, map);
+	if (ret || map->is_iomem || !map->vaddr) {
+		if (!ret)
+			drm_gem_vunmap(obj, map);
+		kfree(map);
+		return NULL;
+	}
+	*cookie_out = map;
+	return map->vaddr;
+}
+
+void aurora_shim_gem_vunmap(struct drm_gem_object *obj, void *cookie)
+{
+	struct iosys_map *map = cookie;
+
+	if (!map)
+		return;
+	if (obj)
+		drm_gem_vunmap(obj, map);
+	kfree(map);
 }
 
 void aurora_shim_clean_range_nodsb(const void *addr, size_t len)

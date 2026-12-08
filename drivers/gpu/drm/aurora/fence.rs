@@ -7,9 +7,73 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 use kernel::dma_fence::{Fence, FenceContexts, FenceObject, FenceOps, RawDmaFence};
+use kernel::drm::gem::{BaseObject, IntoGEMObject};
 use kernel::prelude::*;
+use kernel::sync::aref::ARef;
 use kernel::sync::{new_spinlock_irq, SpinLockIrq};
 use kernel::uapi;
+
+use crate::gem::AuroraBo;
+use crate::shim;
+
+/// Pinned kernel vmap of a user timestamp/query BO cell written in hard-IRQ
+/// before completion fence signaling and unmapped lazily in task context.
+pub(crate) struct TimestampWrite {
+    bo: ARef<AuroraBo>,
+    cookie: *mut shim::GemVmapCookie,
+    cpu: *mut u8,
+    offset: usize,
+    is_wb: bool,
+}
+
+// SAFETY: `TimestampWrite` holds an `ARef<AuroraBo>` and an active `drm_gem_shmem_vmap`
+// until `Drop` (which runs strictly in task context via `drain_retired_timestamps`).
+unsafe impl Send for TimestampWrite {}
+
+impl TimestampWrite {
+    pub(crate) fn new(bo: ARef<AuroraBo>, offset: usize) -> Result<Self> {
+        if offset.checked_add(8).is_none_or(|e| e > bo.size()) {
+            return Err(EINVAL);
+        }
+        let is_wb = (bo.flags & uapi::drm_aurora_gem_flags_DRM_AURORA_GEM_WRITEBACK) != 0;
+        let (cpu, cookie) = shim::gem_vmap(bo.as_raw()).ok_or(ENOMEM)?;
+        Ok(Self {
+            bo,
+            cookie,
+            cpu,
+            offset,
+            is_wb,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn write_hardirq(&self, ts: u64) {
+        let val = ts.max(1).to_le();
+        // SAFETY: `offset + 8 <= bo.size()` was verified in `new()` and `cpu` is vmapped.
+        unsafe {
+            let p = self.cpu.add(self.offset);
+            if ((p as usize) & 7) == 0 {
+                core::ptr::write_volatile(p.cast::<u64>(), val);
+            } else {
+                for (i, b) in val.to_ne_bytes().iter().enumerate() {
+                    core::ptr::write_volatile(p.add(i), *b);
+                }
+            }
+            if self.is_wb {
+                shim::clean_range(p, 8);
+            }
+        }
+    }
+}
+
+impl Drop for TimestampWrite {
+    fn drop(&mut self) {
+        if !self.cookie.is_null() {
+            shim::gem_vunmap(self.bo.as_raw(), self.cookie);
+            self.cookie = core::ptr::null_mut();
+        }
+    }
+}
 
 pub(crate) const STAMP_RING_SIZE: usize = 64;
 const STAMP_RING_MASK: usize = STAMP_RING_SIZE - 1;
@@ -97,6 +161,7 @@ struct StampEntry {
     fence: Option<Fence>,
     is_compute: bool,
     progress_ptr: *mut uapi::drm_aurora_queue_progress,
+    timestamps: Option<KVec<TimestampWrite>>,
 }
 
 impl StampEntry {
@@ -107,6 +172,7 @@ impl StampEntry {
             fence: None,
             is_compute: false,
             progress_ptr: core::ptr::null_mut(),
+            timestamps: None,
         }
     }
 }
@@ -117,6 +183,8 @@ struct StampSlotInner {
     head: usize,
     tail: usize,
     ring: [StampEntry; STAMP_RING_SIZE],
+    retired_ts: [Option<KVec<TimestampWrite>>; STAMP_RING_SIZE],
+    retired_ts_len: usize,
     progress_ptr: *mut uapi::drm_aurora_queue_progress,
     vm_status_ptr: *mut uapi::drm_aurora_vm_status_page,
 }
@@ -166,6 +234,8 @@ impl StampSlot {
                 head: 0,
                 tail: 0,
                 ring: [const { StampEntry::empty() }; STAMP_RING_SIZE],
+                retired_ts: [const { None }; STAMP_RING_SIZE],
+                retired_ts_len: 0,
                 progress_ptr,
                 vm_status_ptr,
             }),
@@ -251,7 +321,7 @@ impl StampSlot {
         user_seq: u64,
         is_compute: bool,
     ) -> Result<(Fence, u64)> {
-        self.push_with_progress(user_seq, is_compute, core::ptr::null_mut())
+        self.push_full(user_seq, is_compute, core::ptr::null_mut(), None)
     }
 
     pub(crate) fn push_with_progress(
@@ -259,6 +329,16 @@ impl StampSlot {
         user_seq: u64,
         is_compute: bool,
         progress_ptr: *mut uapi::drm_aurora_queue_progress,
+    ) -> Result<(Fence, u64)> {
+        self.push_full(user_seq, is_compute, progress_ptr, None)
+    }
+
+    pub(crate) fn push_full(
+        &self,
+        user_seq: u64,
+        is_compute: bool,
+        progress_ptr: *mut uapi::drm_aurora_queue_progress,
+        timestamps: Option<KVec<TimestampWrite>>,
     ) -> Result<(Fence, u64)> {
         let mut g = self.inner.lock();
         if g.head.wrapping_sub(g.tail) >= STAMP_RING_SIZE {
@@ -281,9 +361,28 @@ impl StampSlot {
             fence: Some(fence.clone()),
             is_compute,
             progress_ptr,
+            timestamps,
         };
         g.head = g.head.wrapping_add(1);
         Ok((fence, stamp))
+    }
+
+    /// Release retired timestamp BO vmaps strictly in sleepable task context.
+    pub(crate) fn drain_retired_timestamps(&self) {
+        let mut to_drop: [Option<KVec<TimestampWrite>>; STAMP_RING_SIZE] =
+            [const { None }; STAMP_RING_SIZE];
+        let count = {
+            let mut g = self.inner.lock();
+            let n = g.retired_ts_len;
+            for i in 0..n {
+                to_drop[i] = g.retired_ts[i].take();
+            }
+            g.retired_ts_len = 0;
+            n
+        };
+        for item in to_drop[..count].iter_mut() {
+            let _ = item.take();
+        }
     }
 
     pub(crate) fn in_flight(&self) -> usize {
@@ -348,6 +447,20 @@ impl StampSlot {
                 let is_cl = g.ring[idx].is_compute;
                 let entry_prog = g.ring[idx].progress_ptr;
                 g.ring[idx].progress_ptr = core::ptr::null_mut();
+                if let Some(ts_list) = g.ring[idx].timestamps.take() {
+                    let ts_val = if gpu_ts != 0 { gpu_ts } else { 1 };
+                    for tw in ts_list.iter() {
+                        tw.write_hardirq(ts_val);
+                    }
+                    if g.retired_ts_len < STAMP_RING_SIZE {
+                        let ridx = g.retired_ts_len;
+                        g.retired_ts[ridx] = Some(ts_list);
+                        g.retired_ts_len = ridx + 1;
+                    } else {
+                        /* Keep attached to avoid vunmap in hard-IRQ; will drain in task context. */
+                        g.ring[idx].timestamps = Some(ts_list);
+                    }
+                }
                 to_signal[retired as usize] = g.ring[idx].fence.take();
                 g.tail = g.tail.wrapping_add(1);
                 retired += 1;
@@ -389,6 +502,15 @@ impl StampSlot {
             let mut g = self.inner.lock();
             while g.tail != g.head {
                 let idx = g.tail & STAMP_RING_MASK;
+                if let Some(ts_list) = g.ring[idx].timestamps.take() {
+                    if g.retired_ts_len < STAMP_RING_SIZE {
+                        let ridx = g.retired_ts_len;
+                        g.retired_ts[ridx] = Some(ts_list);
+                        g.retired_ts_len = ridx + 1;
+                    } else {
+                        g.ring[idx].timestamps = Some(ts_list);
+                    }
+                }
                 to_signal[count] = g.ring[idx].fence.take();
                 g.tail = g.tail.wrapping_add(1);
                 count += 1;

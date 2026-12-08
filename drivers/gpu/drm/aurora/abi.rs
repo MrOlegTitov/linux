@@ -20,6 +20,7 @@ pub(crate) const ROOT_VER_HAL300_27_0: u64 = 0x0c8e_0339_8728_04c0;
 pub(crate) const ROOT_VER_HAL300_27_2: u64 = fwabi_tables::FWABI_G17X_26B123_VERSION_WORD;
 
 /* Verified DevCtl opcodes */
+pub(crate) const DEVCTL_TVB_GROW_REPLY: u32 = 0x08;
 pub(crate) const DEVCTL_IDLE_POWER_OFF: u32 = 0x0a;
 pub(crate) const DEVCTL_M5_OPEN_PRI: u32 = 0x15;
 pub(crate) const DEVCTL_HAL200_OPEN_PRI: u32 = 0x16;

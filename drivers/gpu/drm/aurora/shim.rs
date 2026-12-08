@@ -34,6 +34,11 @@ pub(crate) struct WorkCtx {
     _opaque: [u8; 0],
 }
 
+#[repr(C)]
+pub(crate) struct GemVmapCookie {
+    _opaque: [u8; 0],
+}
+
 #[allow(improper_ctypes)]
 extern "C" {
     fn aurora_shim_pm_attach(
@@ -81,6 +86,11 @@ extern "C" {
     ) -> *mut WorkCtx;
     fn aurora_shim_work_queue(work_ctx: *mut WorkCtx) -> bool;
     fn aurora_shim_work_destroy(work_ctx: *mut WorkCtx);
+    fn aurora_shim_gem_vmap(
+        obj: *mut bindings::drm_gem_object,
+        cookie_out: *mut *mut GemVmapCookie,
+    ) -> *mut c_void;
+    fn aurora_shim_gem_vunmap(obj: *mut bindings::drm_gem_object, cookie: *mut GemVmapCookie);
     fn aurora_shim_clean_range(addr: *const c_void, len: usize);
     fn aurora_shim_clean_range_nodsb(addr: *const c_void, len: usize);
     fn aurora_shim_flush_inval_range(addr: *const c_void, len: usize);
@@ -394,6 +404,28 @@ pub(crate) fn work_destroy(work_ctx: *mut WorkCtx) {
     if !work_ctx.is_null() {
         // SAFETY: `work_ctx` was returned by `work_alloc`.
         unsafe { aurora_shim_work_destroy(work_ctx) };
+    }
+}
+
+#[inline]
+pub(crate) fn gem_vmap(
+    obj: *mut bindings::drm_gem_object,
+) -> Option<(*mut u8, *mut GemVmapCookie)> {
+    let mut cookie: *mut GemVmapCookie = core::ptr::null_mut();
+    // SAFETY: caller passes a live referenced shmem GEM object.
+    let cpu = unsafe { aurora_shim_gem_vmap(obj, &mut cookie) };
+    if cpu.is_null() || cookie.is_null() {
+        None
+    } else {
+        Some((cpu.cast::<u8>(), cookie))
+    }
+}
+
+#[inline]
+pub(crate) fn gem_vunmap(obj: *mut bindings::drm_gem_object, cookie: *mut GemVmapCookie) {
+    if !cookie.is_null() {
+        // SAFETY: `cookie` was returned by `gem_vmap` for `obj`.
+        unsafe { aurora_shim_gem_vunmap(obj, cookie) };
     }
 }
 

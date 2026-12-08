@@ -225,8 +225,8 @@ mod tests {
     fn test_vm_mapping_trim_and_split() {
         let mut maps: KVec<vm::VmMapping> = KVec::new();
         let mut dropped: KVec<vm::VmMapping> = KVec::new();
-        maps.push(vm::VmMapping { va: 0x10000, size: 0x40000, _bo: None }, GFP_KERNEL).unwrap();
-        maps.push(vm::VmMapping { va: 0x60000, size: 0x20000, _bo: None }, GFP_KERNEL).unwrap();
+        maps.push(vm::VmMapping { va: 0x10000, size: 0x40000, bo_offset: 0, _bo: None }, GFP_KERNEL).unwrap();
+        maps.push(vm::VmMapping { va: 0x60000, size: 0x20000, bo_offset: 0, _bo: None }, GFP_KERNEL).unwrap();
         /* Non-overlapping probe returns false */
         assert!(!vm::Vm::clear_overlapping_mappings(&mut maps, &mut dropped, 0x90000, 0x10000).unwrap());
         assert!(dropped.is_empty());

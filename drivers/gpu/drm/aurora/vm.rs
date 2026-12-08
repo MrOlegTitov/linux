@@ -115,6 +115,7 @@ struct ClassicRenderPool {
     pb_mgr_fw: FwObj,
     parameter_id: u32,
     uma_submitted: AtomicU64,
+    last_reset_gen: AtomicU64,
     counter_lock: AtomicBool,
     init_submitted: AtomicBool,
     slots: KVec<ClassicRenderPassSlot>,
@@ -159,6 +160,7 @@ struct ClassicComputePool {
 pub(crate) struct VmMapping {
     pub(crate) va: u64,
     pub(crate) size: u64,
+    pub(crate) bo_offset: u64,
     pub(crate) _bo: Option<ARef<AuroraBo>>,
 }
 
@@ -373,11 +375,13 @@ impl Vm {
             } else if m_va < va && m_end > end {
                 /* Hole punched in middle: keep left in place, append right tail */
                 let right_bo = mappings[i]._bo.clone();
+                let right_bo_off = mappings[i].bo_offset.saturating_add(end - m_va);
                 mappings[i].size = va - m_va;
                 if n_splits < splits.len() {
                     splits[n_splits] = Some(VmMapping {
                         va: end,
                         size: m_end - end,
+                        bo_offset: right_bo_off,
                         _bo: right_bo,
                     });
                     n_splits += 1;
@@ -387,6 +391,7 @@ impl Vm {
                 mappings[i].size = va - m_va;
                 i += 1;
             } else {
+                mappings[i].bo_offset = mappings[i].bo_offset.saturating_add(end - m_va);
                 mappings[i].va = end;
                 mappings[i].size = m_end - end;
                 i += 1;
@@ -460,6 +465,7 @@ impl Vm {
                 VmMapping {
                     va,
                     size,
+                    bo_offset,
                     _bo: Some(bo.clone()),
                 },
                 GFP_KERNEL,
@@ -532,6 +538,7 @@ impl Vm {
                             VmMapping {
                                 va: op.va,
                                 size: op.size,
+                                bo_offset: op.bo_offset,
                                 _bo: bo_opt.clone(),
                             },
                             GFP_KERNEL,
@@ -551,6 +558,7 @@ impl Vm {
                             VmMapping {
                                 va: op.va,
                                 size: op.size,
+                                bo_offset: op.bo_offset,
                                 _bo: bo_opt.clone(),
                             },
                             GFP_KERNEL,
@@ -701,7 +709,7 @@ impl Vm {
         let its_fw = fw.alloc_fw_obj_nosync(PAGE_SIZE, false)?;
         fw.sync_and_tlbi_fw();
 
-        let uma_slot = 1 + (self.asid.saturating_sub(1) & 31);
+        let uma_slot = fw.alloc_classic_comp_uma_slot()?;
         /* Initialize persistent compute UMA manager descriptor once */
         // SAFETY: `descriptor_fw.cpu` is a 16 KiB coherent DMA page.
         unsafe {
@@ -777,21 +785,25 @@ impl Vm {
 
         if mapped_new {
             self.uat.tlbi_asid(self.asid);
+        } else {
+            fw.free_classic_comp_uma_slot(uma_slot);
         }
         Ok(refs)
     }
 
     /// Lazily lease this VM's single Classic 27.2 Render `(TA, FS)` pipe pair from `Firmware`
     /// so all render queues inside this VM serialize onto one in-order pair.
-    pub(crate) fn ensure_classic_render_pipe(&self, fw: &Arc<Firmware>) -> Result<Arc<StampSlot>> {
+    /// Returns `(stamp_slot, pair_id)`.
+    pub(crate) fn ensure_classic_render_pipe(&self, fw: &Arc<Firmware>) -> Result<(Arc<StampSlot>, u32)> {
         let mut guard = self.classic_render_pipe.lock();
         if let Some(ref st) = *guard {
-            return Ok(st.stamp_slot.clone());
+            return Ok((st.stamp_slot.clone(), st.pipe.pair_id));
         }
         let pipe = fw.checkout_classic_render_pipe()?;
+        let pair_id = pipe.pair_id;
         let slot = match Arc::pin_init(
             StampSlot::new_with_base(
-                pipe.pair_id,
+                pair_id,
                 pipe.stamp_base,
                 core::ptr::null_mut(),
                 self.status_page_ptr(),
@@ -811,7 +823,7 @@ impl Vm {
             pipe,
             stamp_slot: slot.clone(),
         });
-        Ok(slot)
+        Ok((slot, pair_id))
     }
 
     /// Return `(fs_fw_stamp_va, last_target, fs_event_id)` for an optional FS->Compute barrier.
@@ -871,17 +883,20 @@ impl Vm {
         &self,
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         fw: &Arc<Firmware>,
+        pair_id: u32,
     ) -> Result {
         if self.classic_render_ptr.load(Ordering::Acquire) != 0 {
             return Ok(());
         }
-        self.init_classic_render_pool(ddev, fw)
+        self.init_classic_render_pool(ddev, fw, pair_id)
     }
 
     #[inline]
     fn classic_render_acquire(rp: &ClassicRenderPool) -> ClassicRenderAcquire {
         let prev = rp.uma_submitted.fetch_add(2, Ordering::Relaxed);
         let sub = prev + 2;
+        let cur_rgen = rp.fw.reset_generation();
+        let prev_rgen = rp.last_reset_gen.swap(cur_rgen, Ordering::AcqRel);
         // SAFETY: `uma_submitted_fw.cpu` is a 16 KiB coherent DMA page, serialized by `classic_render_pipe`.
         unsafe {
             core::ptr::write_volatile(rp.uma_submitted_fw.cpu.cast::<u64>(), sub.to_le());
@@ -899,7 +914,7 @@ impl Vm {
             pb_init_blocks: PB_HEAP_BLOCKS,
             parameter_id: rp.parameter_id,
             uma_submitted: sub,
-            init_buffer: prev == 0,
+            init_buffer: prev == 0 || cur_rgen != prev_rgen,
             scene_cpu: sl.scene_fw.cpu,
             scene_fw: sl.scene_fw.gpu_va,
             tpc_gva: sl.tpc_gva,
@@ -918,6 +933,7 @@ impl Vm {
         &self,
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         fw: &Arc<Firmware>,
+        pair_id: u32,
     ) -> Result {
         if self.classic_render_ptr.load(Ordering::Acquire) != 0 {
             return Ok(());
@@ -925,9 +941,11 @@ impl Vm {
 
         let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
 
-        /* Slow path (once per VM): allocate render PB heap, UMA pool, managers & 4 pass slots */
+        /* Slow path (once per VM): allocate render PB heap, UMA pool, managers & pass slots.
+         * Tie `param_id` and `uma_slot` directly to this VM's mutually-exclusive `pair_id`
+         * (`0..8`) so concurrent VMs never collide on firmware UMA or PB slots. */
         let is_g15_abi = self.spec.is_classic_g15();
-        let param_id = (self.asid.saturating_sub(1)) & 15;
+        let param_id = pair_id & 7;
         let uma_slot = 33 + param_id;
 
         let pb_heap_bo = gem::create_internal_bo(ddev, PB_HEAP_BYTES, false)?;
@@ -1119,6 +1137,7 @@ impl Vm {
                 pb_mgr_fw,
                 parameter_id: param_id,
                 uma_submitted: AtomicU64::new(0),
+                last_reset_gen: AtomicU64::new(fw.reset_generation()),
                 counter_lock: AtomicBool::new(false),
                 init_submitted: AtomicBool::new(false),
                 slots,
@@ -1194,6 +1213,36 @@ impl Vm {
         self.status_vmap.addr.cast::<uapi::drm_aurora_vm_status_page>()
     }
 
+    #[inline]
+    pub(crate) fn is_faulted(&self) -> bool {
+        let ptr = self.status_page_ptr();
+        // SAFETY: `status_vmap` is valid for the lifetime of `Vm`.
+        let st = unsafe { core::ptr::read_volatile(&raw const (*ptr).status) };
+        st != uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_OK
+    }
+
+    /// Resolve a user GPU VA covering an 8-byte timestamp cell to `(bo, byte_offset)`.
+    pub(crate) fn lookup_bo_at_va(&self, va: u64) -> Option<(ARef<AuroraBo>, usize)> {
+        let end = va.checked_add(8)?;
+        let g = self.inner.lock();
+        for m in g.mappings.iter() {
+            let m_end = m.va.saturating_add(m.size);
+            if va >= m.va && end <= m_end {
+                let bo = m._bo.as_ref()?;
+                if bo.userptr.is_some() {
+                    return None;
+                }
+                let bo_off = m.bo_offset.checked_add(va - m.va)?;
+                let off_usize = usize::try_from(bo_off).ok()?;
+                if off_usize.checked_add(8)? <= bo.size() {
+                    return Some((bo.clone(), off_usize));
+                }
+                return None;
+            }
+        }
+        None
+    }
+
     pub(crate) fn note_fault(&self, status: u32, fault_va: u64, unit: u32, flags: u32, reset_gen: u64) {
         let ptr = self.status_vmap.addr.cast::<uapi::drm_aurora_vm_status_page>();
         // SAFETY: `status_vmap` is valid for the lifetime of `Vm`.
@@ -1261,6 +1310,7 @@ impl PinnedDrop for Vm {
             let _ = objs.push(cp.counter_fw, GFP_KERNEL);
             let _ = objs.push(cp.its_fw, GFP_KERNEL);
             cp.fw.retire_classic_slot(slot, objs);
+            cp.fw.free_classic_comp_uma_slot(slot);
         }
         crate::shim::vma_revoke(self.status_bo.as_raw(), self.owner_file);
         self.uat.free_asid(self.asid);
