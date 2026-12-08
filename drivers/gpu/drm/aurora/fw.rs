@@ -101,6 +101,7 @@ pub(crate) struct ClassicRenderPipe {
     pub(crate) stamp_base: u64,
     pub(crate) last_target: u32,
     pub(crate) registered: bool,
+    pub(crate) pool: Option<KBox<crate::vm::ClassicRenderPool>>,
 }
 
 pub(crate) const CLASSIC_RENDER_MAX_PAIRS: usize = 8;
@@ -626,15 +627,14 @@ pub(crate) struct Firmware {
     classic_last_fault_info: AtomicU64,
     classic_last_fault_addr: AtomicU64,
     sksm_tvb_work: AtomicU64,
+    sksm_pb_token: AtomicU64,
 
     #[pin]
     init_store: Mutex<Option<OwnedInitData>>,
     #[pin]
     classic_boot_graph: Mutex<Option<FwObj>>,
     #[pin]
-    classic_retired_uma: Mutex<[Option<KVec<FwObj>>; 64]>,
-    #[pin]
-    classic_comp_uma_bitmap: SpinLockIrq<u32>,
+    pub(crate) classic_comp_pool: Mutex<Option<KBox<crate::vm::ClassicComputePool>>>,
     #[pin]
     classic_comp_pipes: Mutex<[Option<KBox<ClassicCompPipe>>; CLASSIC_COMP_MAX_PIPES]>,
     #[pin]
@@ -757,10 +757,10 @@ impl Firmware {
                 classic_last_fault_info: AtomicU64::new(0),
                 classic_last_fault_addr: AtomicU64::new(0),
                 sksm_tvb_work: AtomicU64::new(0),
+                sksm_pb_token: AtomicU64::new(1),
                 init_store <- new_mutex!(None),
                 classic_boot_graph <- new_mutex!(None),
-                classic_retired_uma <- new_mutex!([const { None }; 64]),
-                classic_comp_uma_bitmap <- new_spinlock_irq!(0u32),
+                classic_comp_pool <- new_mutex!(None),
                 classic_comp_pipes <- new_mutex!([const { None }; CLASSIC_COMP_MAX_PIPES]),
                 classic_render_pipes <- new_mutex!(ClassicRenderPipePool {
                     in_use: 0,
@@ -3038,35 +3038,11 @@ impl Firmware {
         }
     }
 
-    /// Allocate a mutually-exclusive Classic 27.2 Compute UMA slot (`1..=32`).
-    pub(crate) fn alloc_classic_comp_uma_slot(&self) -> Result<u32> {
-        let mut bm = self.classic_comp_uma_bitmap.lock();
-        let free = !*bm;
-        if free == 0 {
-            return Err(ENOSPC);
-        }
-        let bit = free.trailing_zeros();
-        *bm |= 1u32 << bit;
-        Ok(1 + bit)
-    }
-
-    /// Release a Classic 27.2 Compute UMA slot (`1..=32`) after VM teardown.
-    pub(crate) fn free_classic_comp_uma_slot(&self, slot: u32) {
-        if (1..=32).contains(&slot) {
-            let mut bm = self.classic_comp_uma_bitmap.lock();
-            *bm &= !(1u32 << (slot - 1));
-        }
-    }
-
-    /// Retain a retired VM's Classic 27.2 UMA/PB descriptor `FwObj`s per hardware slot
-    /// so firmware never dereferences an unmapped `uma_mgr`/`pb_mgr` pointer until a
-    /// subsequent VM has published and retired in the same hardware slot.
-    pub(crate) fn retire_classic_slot(&self, slot: u32, objs: KVec<FwObj>) {
-        let prev = {
-            let mut tbl = self.classic_retired_uma.lock();
-            tbl[(slot as usize) & 63].replace(objs)
-        };
-        drop(prev);
+    /// Allocate a fresh monotonic PB token so recycled SKSM render graphs never repeat
+    /// an old `(context_id, pb_token)` identity across VM switches.
+    #[inline]
+    pub(crate) fn next_pb_token(&self) -> u64 {
+        self.sksm_pb_token.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Execute the Classic 27.2 (`26B123`) fault/halt recovery handshake on
@@ -3260,17 +3236,15 @@ impl Firmware {
 
     /// Check out a device-lifetime Classic 27.2 Render `(TA, FS)` pipe pair (max 8 active VMs;
     /// firmware events `0x70..=0x7f` fill bits `16..31` of event word 3).
+    /// Always prefers the lowest free `pair_id` so warm device-lifetime PB/UMA pools are reused.
     pub(crate) fn checkout_classic_render_pipe(&self) -> Result<KBox<ClassicRenderPipe>> {
         let (pair_id, existing) = {
             let mut pool = self.classic_render_pipes.lock();
             let mut chosen: Option<u32> = None;
             let cap = CLASSIC_RENDER_MAX_PAIRS as u32;
-            let start = pool.next_hint % cap;
-            for step in 0..cap {
-                let id = (start + step) % cap;
+            for id in 0..cap {
                 if (pool.in_use & (1u16 << id)) == 0 {
                     pool.in_use |= 1u16 << id;
-                    pool.next_hint = (id + 1) % cap;
                     chosen = Some(id);
                     break;
                 }
@@ -3361,6 +3335,7 @@ impl Firmware {
                     stamp_base: 0,
                     last_target: 0,
                     registered: false,
+                    pool: None,
                 },
                 GFP_KERNEL,
             )?)
@@ -3456,18 +3431,20 @@ impl Firmware {
         let _ = self.quarantined_sksm_comp.lock().push(g, GFP_KERNEL);
     }
 
-    /// Drain a Classic 27.2 `qstate` (and optional completion stamp) before returning its pipe.
+    /// Drain a Classic 27.2 `qstate` (`DONE == READ == WRITE`) and completion stamp
+    /// before returning its pipe to the device-lifetime pool.
     pub(crate) fn drain_classic_qstate(&self, qs_cpu: *mut u8, stamp_cpu: *mut u8, last_target: u32) {
         if !self.spec.is_classic() || !self.is_healthy() || qs_cpu.is_null() {
             return;
         }
-        for _ in 0..200 {
+        for _ in 0..2000 {
             if !self.is_healthy() {
                 return;
             }
             // SAFETY: `qs_cpu` covers 0x60 bytes of valid DMA memory; `stamp_cpu` (when non-null) covers 64 bytes.
             let done = unsafe {
                 shim::flush_inval_range(qs_cpu, 0x60);
+                let dn = u32::from_le(core::ptr::read_volatile(qs_cpu.cast::<u32>()));
                 let rd = u32::from_le(core::ptr::read_volatile(qs_cpu.add(0x30).cast::<u32>()));
                 let wr = u32::from_le(core::ptr::read_volatile(qs_cpu.add(0x40).cast::<u32>()));
                 let stamp_ok = if last_target == 0 || stamp_cpu.is_null() {
@@ -3477,7 +3454,7 @@ impl Firmware {
                     let cur = u32::from_le(core::ptr::read_volatile(stamp_cpu.cast::<u32>()));
                     cur.wrapping_sub(last_target) < 0x8000_0000
                 };
-                rd == wr && stamp_ok
+                dn == wr && rd == wr && stamp_ok
             };
             if done {
                 return;
@@ -3841,11 +3818,19 @@ impl Firmware {
         self.quarantined_sksm_comp.lock().clear();
         self.quarantined_sksm_render.lock().clear();
         {
-            let mut ru = self.classic_retired_uma.lock();
-            for slot in ru.iter_mut() {
+            let mut cp = self.classic_comp_pipes.lock();
+            for slot in cp.iter_mut() {
                 let _ = slot.take();
             }
         }
+        {
+            let mut rp = self.classic_render_pipes.lock();
+            for slot in rp.pipes.iter_mut() {
+                let _ = slot.take();
+            }
+            rp.in_use = 0;
+        }
+        let _ = self.classic_comp_pool.lock().take();
     }
 }
 

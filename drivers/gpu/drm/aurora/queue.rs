@@ -110,6 +110,7 @@ pub(crate) struct SksmComputeGraph {
     pool_bytes: usize,
     fl_slot: u32,
     item_prod: u32,
+    last_target_stamp: u32,
     submitted: u64,
     m5_installed: bool,
 }
@@ -431,6 +432,7 @@ impl SksmComputeGraph {
                 pool_bytes,
                 fl_slot,
                 item_prod: 0,
+                last_target_stamp: 0,
                 submitted: 0,
                 m5_installed: false,
             },
@@ -472,6 +474,33 @@ impl SksmComputeGraph {
             ))
         }
     }
+
+    fn is_drained(&self) -> bool {
+        if self.submitted == 0 {
+            return true;
+        }
+        // SAFETY: `SKSM_GRAPH_CURSORS_OFF + 0x80 <= 0xc000` and `SKSM_SUPPORT_STAMP_OFF + 4 <= PAGE_SIZE`.
+        unsafe {
+            shim::flush_inval_range(self.graph.cpu.add(SKSM_GRAPH_CURSORS_OFF), 0x80);
+            let done = u32::from_le(core::ptr::read_volatile(
+                self.graph.cpu.add(SKSM_GRAPH_CURSORS_OFF).cast::<u32>(),
+            ));
+            let read = u32::from_le(core::ptr::read_volatile(
+                self.graph.cpu.add(SKSM_GRAPH_CURSORS_OFF + 0x30).cast::<u32>(),
+            ));
+            if done != self.item_prod || read != self.item_prod {
+                return false;
+            }
+            if self.last_target_stamp == 0 {
+                return true;
+            }
+            shim::flush_inval_range(self.support.cpu.add(SKSM_SUPPORT_STAMP_OFF), 64);
+            let cur = u32::from_le(core::ptr::read_volatile(
+                self.support.cpu.add(SKSM_SUPPORT_STAMP_OFF).cast::<u32>(),
+            ));
+            cur.wrapping_sub(self.last_target_stamp) < 0x8000_0000
+        }
+    }
 }
 
 pub(crate) struct SksmRenderGraph {
@@ -485,6 +514,7 @@ pub(crate) struct SksmRenderGraph {
     ta_qid: u32,
     fs_qid: u32,
     pb_slot: u32,
+    pb_token: u64,
     fl_slot: u32,
     ta_kick_ring: FwObj,
     ta_kick_gva: u64,
@@ -527,6 +557,7 @@ pub(crate) struct SksmRenderGraph {
     rpool_bytes: usize,
     ta_item_prod: u32,
     fs_item_prod: u32,
+    last_target_stamp: u32,
     submitted: u64,
     m5_installed: bool,
     aux_fb_dirty: [bool; SKSM_RENDER_SLOTS],
@@ -571,6 +602,9 @@ impl SksmRenderGraph {
         if self.mapped_asid != vm.asid {
             self.needs_reconfig = true;
             self.mapped_asid = vm.asid;
+            if self.is_m5 {
+                self.pb_token = self.fw.next_pb_token();
+            }
         }
         self.aux_fb_dirty = [true; SKSM_RENDER_SLOTS];
         self.mapped_vm_id = vm.id;
@@ -982,6 +1016,7 @@ impl SksmRenderGraph {
                     ta_qid,
                     fs_qid,
                     pb_slot,
+                    pb_token: fw.next_pb_token(),
                     fl_slot,
                     ta_kick_ring,
                     ta_kick_gva,
@@ -1024,6 +1059,7 @@ impl SksmRenderGraph {
                     rpool_bytes,
                     ta_item_prod: 0,
                     fs_item_prod: 0,
+                    last_target_stamp: 0,
                     submitted: 0,
                     m5_installed: false,
                     aux_fb_dirty: [true; SKSM_RENDER_SLOTS],
@@ -1118,6 +1154,50 @@ impl SksmRenderGraph {
                     self.queues.cpu.add(0x9080).cast::<u32>(),
                 )),
             )
+        }
+    }
+
+    fn is_drained(&self) -> bool {
+        if self.submitted == 0 {
+            return true;
+        }
+        // SAFETY: `0x9000..0x9100` lies inside `queues`; `SKSM_SUPPORT_STAMP_OFF + 4 <= PAGE_SIZE`.
+        unsafe {
+            shim::flush_inval_range(self.queues.cpu.add(0x9000), 0x100);
+            let d_ta = u32::from_le(core::ptr::read_volatile(
+                self.queues.cpu.add(0x9000).cast::<u32>(),
+            ));
+            let r_ta = u32::from_le(core::ptr::read_volatile(
+                self.queues.cpu.add(0x9030).cast::<u32>(),
+            ));
+            let d_fs = u32::from_le(core::ptr::read_volatile(
+                self.queues.cpu.add(0x9080).cast::<u32>(),
+            ));
+            let r_fs = u32::from_le(core::ptr::read_volatile(
+                self.queues.cpu.add(0x90b0).cast::<u32>(),
+            ));
+            if d_ta != self.ta_item_prod
+                || r_ta != self.ta_item_prod
+                || d_fs != self.fs_item_prod
+                || r_fs != self.fs_item_prod
+            {
+                return false;
+            }
+            if self.last_target_stamp == 0 {
+                return true;
+            }
+            shim::flush_inval_range(self.ta_support.cpu.add(SKSM_SUPPORT_STAMP_OFF), 64);
+            let ta_cur = u32::from_le(core::ptr::read_volatile(
+                self.ta_support.cpu.add(SKSM_SUPPORT_STAMP_OFF).cast::<u32>(),
+            ));
+            if ta_cur.wrapping_sub(self.last_target_stamp) >= 0x8000_0000 {
+                return false;
+            }
+            shim::flush_inval_range(self.fs_support.cpu.add(SKSM_SUPPORT_STAMP_OFF), 64);
+            let fs_cur = u32::from_le(core::ptr::read_volatile(
+                self.fs_support.cpu.add(SKSM_SUPPORT_STAMP_OFF).cast::<u32>(),
+            ));
+            fs_cur.wrapping_sub(self.last_target_stamp) < 0x8000_0000
         }
     }
 }
@@ -1593,8 +1673,7 @@ impl Queue {
                     {
                         return Err(E2BIG);
                     }
-                    let (rslot_arc, pair_id) = self.vm.ensure_classic_render_pipe(&self.fw)?;
-                    self.vm.ensure_classic_render_pool_ready(ddev, &self.fw, pair_id)?;
+                    let rslot_arc = self.vm.ensure_classic_render_ready(ddev, &self.fw)?;
                     classic_ren_slot = Some(rslot_arc);
                 }
             }
@@ -1908,6 +1987,7 @@ impl Queue {
                     let ann_va = sc.records.gpu_va + (rec_off + 0x800) as u64;
                     let ts_va = sc.records.gpu_va + (rec_off + 0x1000) as u64;
                     let target_stamp = (stamp_val as u32).wrapping_mul(0x100);
+                    sc.last_target_stamp = target_stamp;
                     let support_va = sc.support.gpu_va;
 
                     /* Increment WorkNode submitted counter (+0x8000) and pool submitted counter */
@@ -2152,7 +2232,7 @@ impl Queue {
                 let mut rp_guard = self.vm.classic_render_pipe.lock();
                 let st = (*rp_guard).as_mut().ok_or(ENODEV)?;
                 st.stamp_slot.drain_retired_timestamps();
-                let acq = self.vm.next_classic_render_acquire()?;
+                let acq = Vm::classic_render_acquire(st.pipe.pool.as_deref().ok_or(ENODEV)?);
                 let geo = ClassicGeometry::new(&cmd.render, acq.heap_gva, self.num_clusters, self.spec.gpu_gen);
                 let (fence, stamp_val) =
                     st.stamp_slot.push_full(cmd.seq, false, g.progress_vmap_ptr, ts_writes)?;
@@ -2503,7 +2583,7 @@ impl Queue {
                             true,
                             1,
                             pb_va,
-                            1,
+                            sr.pb_token,
                             sr.pb_slot,
                             sr.pb_slot, /* M5 puts pb_slot in fragment_qid */
                             Some(init_seed),
@@ -2664,6 +2744,7 @@ impl Queue {
                 );
 
                 let target_stamp = (stamp_val as u32).wrapping_mul(0x100);
+                sr.last_target_stamp = target_stamp;
                 let prev_target = target_stamp.wrapping_sub(0x100);
                 // SAFETY: `fs_support.cpu` & `ta_support.cpu` + `SKSM_SUPPORT_STAMP_OFF` are valid u32 cells.
                 let (cur_fs_st, cur_ta_st) = unsafe {
@@ -2794,7 +2875,7 @@ impl Queue {
                             true,
                             1,
                             pb_va,
-                            1,
+                            sr.pb_token,
                             sr.pb_slot,
                             sr.fs_qid,
                             Some(prev_seed),
@@ -3254,10 +3335,10 @@ impl PinnedDrop for Queue {
             self.fw.return_classic_comp_pipe(pipe);
         } else {
             if let Some(mut sc) = sksm_comp {
-                let mut drained = sc.submitted == 0;
+                let mut drained = sc.is_drained();
                 if !drained && self.fw.is_healthy() {
-                    for _ in 0..4000 {
-                        if sc.read_item_done() == sc.item_prod {
+                    for _ in 0..10000 {
+                        if sc.is_drained() {
                             drained = true;
                             break;
                         }
@@ -3283,11 +3364,10 @@ impl PinnedDrop for Queue {
                 self.stamp_slot.detach_pages();
             }
             if let Some(mut sr) = sksm_rend {
-                let mut drained = sr.submitted == 0;
+                let mut drained = sr.is_drained();
                 if !drained && self.fw.is_healthy() {
-                    for _ in 0..4000 {
-                        let (d_ta, d_fs) = sr.read_pair_done();
-                        if d_ta == sr.ta_item_prod && d_fs == sr.fs_item_prod {
+                    for _ in 0..10000 {
+                        if sr.is_drained() {
                             drained = true;
                             break;
                         }
