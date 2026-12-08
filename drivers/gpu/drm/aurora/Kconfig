@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config DRM_AURORA
+	tristate "Aurora Silicon AGX GPU driver in Rust (M1-M6, A18 Pro)"
+	depends on RUST
+	depends on DRM=y
+	depends on (ARM64 && ARCH_APPLE) || COMPILE_TEST
+	depends on MMU
+	select DRM_GEM_SHMEM_HELPER
+	select RUST_DRM_GEM_SHMEM_HELPER
+	select APPLE_RTKIT if ARCH_APPLE
+	help
+	  Clean-slate Rust DRM driver for Apple Silicon AGX GPUs across M1
+	  through M6 and A18 Pro. Implements a single data-driven, lock-minimal
+	  architecture with versioned firmware ABI profiles, shared-memory
+	  submission rings, batched VM_BIND with coalesced TLB invalidation,
+	  and raw hard-IRQ fence retirement.
+
+	  If compiled as a module, it will be called drm_aurora.
