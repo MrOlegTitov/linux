@@ -463,15 +463,15 @@ impl Vm {
         let eff_prot = Self::effective_bo_prot(bo, prot);
         let pages = gem::bo_dma_pages(bo, bound_dev, bo_offset, size, single_page)?;
         let mut dropped: KVec<VmMapping> = KVec::new();
-        let needs_tlbi = {
+        {
             let mut g = self.inner.lock();
             g.mappings.reserve(4, GFP_KERNEL)?;
-            let had_existing = if single_page {
-                g.pt.map_user_range(va, pages[0], size, eff_prot, true)?
+            if single_page {
+                let _ = g.pt.map_user_range(va, pages[0], size, eff_prot, true)?;
             } else {
-                g.pt.map_user_pages(va, &pages, eff_prot)?
-            };
-            let ov = Self::clear_overlapping_mappings(&mut g.mappings, &mut dropped, va, size)?;
+                let _ = g.pt.map_user_pages(va, &pages, eff_prot)?;
+            }
+            let _ = Self::clear_overlapping_mappings(&mut g.mappings, &mut dropped, va, size)?;
             g.mappings.push(
                 VmMapping {
                     va,
@@ -481,13 +481,10 @@ impl Vm {
                 },
                 GFP_KERNEL,
             )?;
-            had_existing || ov
-        };
-        if needs_tlbi {
-            self.uat.tlbi_range(self.asid, va, size);
-        } else {
-            shim::dsb_sy();
         }
+        /* Apple UAT caches negative (unmapped) translations, so invalidate the
+         * mapped range even for fresh 0 -> valid PTE installations. */
+        self.uat.tlbi_range(self.asid, va, size);
         drop(dropped);
         Ok(())
     }
@@ -609,14 +606,11 @@ impl Vm {
             Ok(())
         })();
 
-        /* Phase 3: Coalesced TLBI only when unmapping or replacing existing PTEs;
-         * fresh 0 -> valid PTE installation on Apple UAT needs only a DSB SY. */
+        /* Phase 3: Always coalesce-invalidate the touched range — Apple UAT can
+         * cache negative (unmapped) translations, so fresh 0 -> valid maps need TLBI too. */
+        let _ = needs_tlbi;
         if max_end > min_va {
-            if needs_tlbi {
-                self.uat.tlbi_range(self.asid, min_va, max_end - min_va);
-            } else {
-                shim::dsb_sy();
-            }
+            self.uat.tlbi_range(self.asid, min_va, max_end - min_va);
         }
         drop(dropped);
         commit_res

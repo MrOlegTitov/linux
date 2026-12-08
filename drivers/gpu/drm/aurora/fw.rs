@@ -1916,10 +1916,12 @@ impl Firmware {
         let mut tx = self.classic_tx.lock();
         let prod = tx.prod[ch] & 0xff;
         /* Backpressure against the 256-slot submit channel ring (`AHEAD_RECORDS = 128`)
-         * so concurrent workers can never lap unconsumed firmware submit records. */
+         * so concurrent workers can never lap unconsumed firmware submit records.
+         * Check `crashed` rather than `is_healthy()` because `register_classic_sched_ctx()`
+         * invokes `submit_classic_work()` during `Firmware::boot()` before `healthy` flips true. */
         let mut waited = 0u32;
         loop {
-            if !self.is_healthy() {
+            if self.crashed.load(Ordering::Acquire) != 0 {
                 return Err(EIO);
             }
             // SAFETY: `st_off` lies inside `priv_cluster` (0x90000 bytes).

@@ -1136,11 +1136,11 @@ impl Uat {
     pub(crate) fn tlbi_range(&self, asid: u32, va: u64, size: u64) {
         self.tlbi_count.fetch_add(1, Ordering::Relaxed);
         let pages = size >> PAGE_SHIFT;
-        if pages >= 2048 {
-            shim::tlbi_aside1os(asid);
-            return;
-        }
         if self.spec.has_flag(crate::chip::CHIP_F_PAGE_TLBI) {
+            if pages >= 64 {
+                shim::tlbi_aside1os(asid);
+                return;
+            }
             shim::dsb_sy();
             let mut off = 0u64;
             while off < size {
@@ -1149,6 +1149,10 @@ impl Uat {
             }
             shim::dsb_sy();
         } else {
+            if pages >= 2048 {
+                shim::tlbi_aside1os(asid);
+                return;
+            }
             shim::tlbi_rvae1os_range(asid, va, size);
         }
     }
