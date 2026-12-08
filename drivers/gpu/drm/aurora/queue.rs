@@ -1645,7 +1645,7 @@ impl Queue {
         let is_g15_abi = self.spec.is_classic_g15();
 
         for cmd in cmds.iter() {
-            if self.spec.is_classic() && self.fw.is_classic_recovering() {
+            if self.fw.is_classic_recovering() {
                 for _ in 0..600 {
                     if !self.fw.is_classic_recovering() || !self.fw.is_healthy() {
                         break;
@@ -2238,7 +2238,10 @@ impl Queue {
                 let mut rp_guard = self.vm.classic_render_pipe.lock();
                 let st = (*rp_guard).as_mut().ok_or(ENODEV)?;
                 st.stamp_slot.drain_retired_timestamps();
-                let acq = Vm::classic_render_acquire(st.pipe.pool.as_deref().ok_or(ENODEV)?);
+                let acq = Vm::classic_render_acquire(
+                    st.pipe.pool.as_deref().ok_or(ENODEV)?,
+                    self.vm.id,
+                );
                 let geo = ClassicGeometry::new(&cmd.render, acq.heap_gva, self.num_clusters, self.spec.gpu_gen);
                 let (fence, stamp_val) =
                     st.stamp_slot.push_full(cmd.seq, false, g.progress_vmap_ptr, ts_writes)?;
@@ -3233,27 +3236,41 @@ impl Queue {
         }
         drop(g);
 
-        /* Attach final fence to output syncobjs (handling cumulative timeline anchor) */
-        let final_fence = match last_fence {
-            Some(f) => f,
-            None => {
-                let latest_render = || {
-                    if self.spec.is_classic() {
-                        self.vm.latest_classic_render_fence()
-                    } else {
-                        self.render_stamp_slot.latest_pending()
-                    }
-                };
-                let pending = if last_was_compute {
-                    self.stamp_slot.latest_pending().or_else(latest_render)
+        /* Attach cumulative fence covering BOTH Compute and Render engines on this queue
+         * so out_syncs never signal early while the other engine still has work in flight. */
+        let pending_comp = self.stamp_slot.latest_pending();
+        let pending_rend = if self.spec.is_classic() {
+            self.vm.latest_classic_render_fence()
+        } else {
+            self.render_stamp_slot.latest_pending()
+        };
+        let combined_pending = match (pending_comp, pending_rend) {
+            (Some(cf), Some(rf)) => {
+                let raw = shim::fence_combine(cf.raw(), rf.raw());
+                if !raw.is_null() {
+                    // SAFETY: `fence_combine` returns an owned `struct dma_fence` reference.
+                    Some(unsafe { Fence::from_raw(raw) })
                 } else {
-                    latest_render().or_else(|| self.stamp_slot.latest_pending())
-                };
-                match pending {
-                    Some(f) => f,
-                    None => self.stamp_slot.new_signaled_fence()?,
+                    Some(if last_was_compute { cf } else { rf })
                 }
             }
+            (Some(cf), None) => Some(cf),
+            (None, Some(rf)) => Some(rf),
+            (None, None) => None,
+        };
+        let final_fence = match (last_fence, combined_pending) {
+            (Some(lf), Some(cp)) => {
+                let raw = shim::fence_combine(lf.raw(), cp.raw());
+                if !raw.is_null() {
+                    // SAFETY: `fence_combine` returns an owned `struct dma_fence` reference.
+                    unsafe { Fence::from_raw(raw) }
+                } else {
+                    lf
+                }
+            }
+            (Some(lf), None) => lf,
+            (None, Some(cp)) => cp,
+            (None, None) => self.stamp_slot.new_signaled_fence()?,
         };
 
         let exported_fence = if let Some(aidx) = anchor_idx {

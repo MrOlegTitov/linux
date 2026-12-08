@@ -811,13 +811,14 @@ impl Firmware {
             GFP_KERNEL,
         )?;
 
+        let rw = shim::work_alloc(
+            classic_recovery_work_cb,
+            Arc::as_ptr(&fw) as *const Firmware as *mut c_void,
+        );
+        fw.classic_recovery_work
+            .store(rw as usize as u64, Ordering::Release);
+
         if spec.is_classic() {
-            let w = shim::work_alloc(
-                classic_recovery_work_cb,
-                Arc::as_ptr(&fw) as *const Firmware as *mut c_void,
-            );
-            fw.classic_recovery_work
-                .store(w as usize as u64, Ordering::Release);
             fw.boot_classic(topo, opp, asc)?;
         } else {
             let w = shim::work_alloc(
@@ -1812,7 +1813,7 @@ impl Firmware {
                     }
                     if tag == abi::EVENT_TAG_FAULT || tag == abi::EVENT_TAG_RESTART {
                         self.fault_count.fetch_add(1, Ordering::Relaxed);
-                        if self.spec.is_classic() {
+                        if self.spec.is_classic() || tag == abi::EVENT_TAG_RESTART {
                             self.classic_last_fault_info.store(finfo, Ordering::Release);
                             self.classic_last_fault_addr.store(faddr, Ordering::Release);
                             let w = self.classic_recovery_work.load(Ordering::Acquire)
@@ -3158,20 +3159,27 @@ impl Firmware {
         self.classic_recovery_active.load(Ordering::Acquire)
     }
 
-    /// Execute the Classic 27.2 (`26B123`) fault/halt recovery handshake on
-    /// `FirmwareData::phase` (`priv_cluster + 0x18000 + 0x5190`): `1 -> 2 -> 3 -> 0`.
+    /// Execute the firmware fault/halt recovery handshake (`1 -> 2 -> 3 -> 0`) on:
+    /// - Classic 27.2 (`26B123`): `FirmwareData::phase` (`priv_cluster + 0x18000 + 0x5190`)
+    /// - G17P HAL200: `PrimaryStatusB::recovery_state` (`priv_cluster + 0x340 + 0x4900`)
+    /// - M5 HAL300: `PrimaryStatusB::recovery_state` (`priv_cluster + 0x340 + 0x4ae0`)
     fn run_classic_recovery(&self) {
         if self.classic_recovery_active.swap(true, Ordering::AcqRel) {
             return;
         }
         let priv_cpu = self.priv_cpu_ptr.load(Ordering::Acquire) as usize as *mut u8;
         if !priv_cpu.is_null() && self.healthy.load(Ordering::Acquire) {
-            const FWDATA_GEN_OFF: usize = 0x18000 + 0x5180;
-            const FWDATA_PHASE_OFF: usize = 0x18000 + 0x5190;
-            // SAFETY: `priv_cluster` is 0x90000 bytes and stays valid until `shutdown()`.
-            let phase_ptr = unsafe { priv_cpu.add(FWDATA_PHASE_OFF).cast::<u32>() };
-            // SAFETY: `priv_cluster` is 0x90000 bytes and stays valid until `shutdown()`.
-            let gen_ptr = unsafe { priv_cpu.add(FWDATA_GEN_OFF).cast::<u64>() };
+            let (gen_off, phase_off, kind): (usize, usize, &str) = if self.spec.is_classic() {
+                (0x18000 + 0x5180, 0x18000 + 0x5190, "Classic 27.2")
+            } else if self.spec.is_m5_family() {
+                (0x340 + 0x4ad0, 0x340 + 0x4ae0, "M5 HAL300")
+            } else {
+                (0x340 + 0x48f0, 0x340 + 0x4900, "G17P HAL200")
+            };
+            // SAFETY: `priv_cluster` covers `phase_off + 64` and stays valid until `shutdown()`.
+            let phase_ptr = unsafe { priv_cpu.add(phase_off).cast::<u32>() };
+            // SAFETY: `priv_cluster` covers `gen_off + 64` and stays valid until `shutdown()`.
+            let gen_ptr = unsafe { priv_cpu.add(gen_off).cast::<u64>() };
 
             let read_phase = || -> u32 {
                 shim::flush_inval_range(phase_ptr.cast::<u8>(), 64);
@@ -3192,7 +3200,7 @@ impl Firmware {
                 fsleep(Delta::from_millis(1));
                 waited_ms += 1;
                 phase = read_phase();
-                if phase == 0 && waited_ms >= 25 {
+                if phase == 0 && waited_ms >= 50 {
                     break;
                 }
             }
@@ -3227,7 +3235,8 @@ impl Firmware {
                             unsafe { kernel::device::Device::from_raw(self.raw_dev) };
                         dev_warn!(
                             dev,
-                            "Classic 27.2 GPU recovery gen={} (reset={}) resumed\n",
+                            "{} GPU recovery gen={} (reset={}) resumed\n",
+                            kind,
                             fw_gen,
                             r,
                         );
@@ -3240,15 +3249,16 @@ impl Firmware {
                             unsafe { kernel::device::Device::from_raw(self.raw_dev) };
                         dev_err!(
                             dev,
-                            "Classic 27.2 GPU recovery timed out waiting for phase 3 (phase={})\n",
+                            "{} GPU recovery timed out waiting for phase 3 (phase={})\n",
+                            kind,
                             cur,
                         );
                     }
                     self.reset_generation()
                 };
 
-                /* Step 4: Now that firmware has resumed (and `reset_gen` is updated so
-                 * subsequent acquires re-seed UMA/PB pools), fault & abort in-flight slots. */
+                /* Step 4: Now that firmware has resumed (and `reset_gen` is updated),
+                 * fault & abort in-flight slots so callers wake with EIO/DEVICE_LOST. */
                 let mut active: KVec<Arc<StampSlot>> = KVec::new();
                 {
                     let slots = self.slots.lock();

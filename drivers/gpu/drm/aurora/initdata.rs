@@ -631,10 +631,10 @@ fn populate_m5_hwdata(
     put_u32(hw, 0x10e0, n_states);
     put_u32(hw, 0x2660, 0);
     put_u32(hw, 0x268c, enabled_cores); /* M5_HW_ENABLED_CORES */
-    put_u32(hw, 0x26b0 + 8, 0x0020_0000); /* min parameter buffer (post-insert offset) */
+    put_u32(hw, 0x26b0, 0x0020_0000); /* min parameter buffer (already post-insert offset) */
     put_u32(hw, 0x271c, 2000); /* pause timeout us (0x2714 + 8) */
-    put_u32(hw, 0x2728 + 8, 0);
-    put_u32(hw, 0x272c + 8, 1); /* post-insert offset */
+    put_u32(hw, 0x2728, 0);
+    put_u32(hw, 0x272c, 1); /* already post-insert offset */
     put_u32(hw, 0x283a + 8, 1);
     put_u32(hw, 0x283e + 8, 1);
 

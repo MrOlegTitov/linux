@@ -97,6 +97,10 @@ extern "C" {
     fn aurora_shim_flush_inval_range_nodsb(addr: *const c_void, len: usize);
     fn aurora_shim_dsb_sy();
     fn aurora_shim_fence_is_signaled(fence: *mut bindings::dma_fence) -> bool;
+    fn aurora_shim_fence_combine(
+        a: *mut bindings::dma_fence,
+        b: *mut bindings::dma_fence,
+    ) -> *mut bindings::dma_fence;
     fn aurora_shim_tlbi_vmalle1os();
     fn aurora_shim_tlbi_aside1os(asid: u32);
     fn aurora_shim_tlbi_vae1os(asid: u32, va: u64);
@@ -463,6 +467,16 @@ pub(crate) fn dsb_sy() {
 pub(crate) fn fence_is_signaled(fence: *mut bindings::dma_fence) -> bool {
     // SAFETY: caller passes a live referenced `struct dma_fence`.
     unsafe { aurora_shim_fence_is_signaled(fence) }
+}
+
+#[inline]
+pub(crate) fn fence_combine(
+    a: *mut bindings::dma_fence,
+    b: *mut bindings::dma_fence,
+) -> *mut bindings::dma_fence {
+    // SAFETY: caller passes live referenced (or null) `struct dma_fence` pointers;
+    // returns an owned reference to either one fence or a new `dma_fence_array`.
+    unsafe { aurora_shim_fence_combine(a, b) }
 }
 
 #[inline]

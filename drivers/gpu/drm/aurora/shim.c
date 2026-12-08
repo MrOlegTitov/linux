@@ -10,6 +10,7 @@
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/dma-fence.h>
+#include <linux/dma-fence-array.h>
 #include <linux/dma-mapping.h>
 #include <linux/io.h>
 #include <linux/jiffies.h>
@@ -84,6 +85,8 @@ void aurora_shim_flush_inval_range(const void *addr, size_t len);
 void aurora_shim_flush_inval_range_nodsb(const void *addr, size_t len);
 void aurora_shim_dsb_sy(void);
 bool aurora_shim_fence_is_signaled(struct dma_fence *fence);
+struct dma_fence *aurora_shim_fence_combine(struct dma_fence *a,
+					    struct dma_fence *b);
 void aurora_shim_tlbi_vmalle1os(void);
 void aurora_shim_tlbi_aside1os(u32 asid);
 void aurora_shim_tlbi_vae1os(u32 asid, u64 va);
@@ -693,6 +696,48 @@ void aurora_shim_dsb_sy(void)
 bool aurora_shim_fence_is_signaled(struct dma_fence *fence)
 {
 	return fence && dma_fence_is_signaled(fence);
+}
+
+static u64 aurora_combine_ctx;
+static atomic64_t aurora_combine_seq = ATOMIC64_INIT(0);
+
+struct dma_fence *aurora_shim_fence_combine(struct dma_fence *a,
+					    struct dma_fence *b)
+{
+	struct dma_fence **fences;
+	struct dma_fence_array *array;
+	u64 ctx;
+
+	if (!a && !b)
+		return NULL;
+	if (!a || dma_fence_is_signaled(a))
+		return b ? dma_fence_get(b) : NULL;
+	if (!b || dma_fence_is_signaled(b) || a == b)
+		return dma_fence_get(a);
+
+	ctx = READ_ONCE(aurora_combine_ctx);
+	if (unlikely(!ctx)) {
+		u64 fresh = dma_fence_context_alloc(1);
+
+		ctx = cmpxchg(&aurora_combine_ctx, 0, fresh);
+		if (!ctx)
+			ctx = fresh;
+	}
+
+	fences = kmalloc_array(2, sizeof(*fences), GFP_KERNEL);
+	if (!fences)
+		return NULL;
+	fences[0] = dma_fence_get(a);
+	fences[1] = dma_fence_get(b);
+	array = dma_fence_array_create(2, fences, ctx,
+				       (unsigned int)atomic64_inc_return(&aurora_combine_seq));
+	if (!array) {
+		dma_fence_put(fences[0]);
+		dma_fence_put(fences[1]);
+		kfree(fences);
+		return NULL;
+	}
+	return &array->base;
 }
 
 void aurora_shim_tlbi_vmalle1os(void)
