@@ -2194,7 +2194,7 @@ pub(crate) fn encode_sksm_render_kick_entry(
     prio: u8,
     ts: u64,
     parent_ts: u64,
-    own_ta_dep: Option<(u32, u64)>,
+    extra_dep: Option<(u32, u64, u64)>,
     desc_fw_va: u64,
     desc_low_va: u64,
     queue_va: u64,
@@ -2209,10 +2209,10 @@ pub(crate) fn encode_sksm_render_kick_entry(
 
     let mut dep_count: u32 = 0;
     let mut dep_types: u64 = 0;
-    if let Some((ta_qid, ta_ts)) = own_ta_dep {
-        put_u64(dst, 0x028 + (dep_count as usize) * 8, ta_ts | ((ta_qid as u64) << 40));
+    if let Some((dep_qid, dep_ts, m5_class)) = extra_dep {
+        put_u64(dst, 0x028 + (dep_count as usize) * 8, dep_ts | ((dep_qid as u64) << 40));
         if is_m5 {
-            dep_types |= 1u64 << (dep_count * 2); /* completion class for own TA */
+            dep_types |= (m5_class & 3) << (dep_count * 2);
         }
         dep_count += 1;
     }
@@ -2232,10 +2232,7 @@ pub(crate) fn encode_sksm_render_kick_entry(
         | (0xffffu64 << 48);
     put_u64(dst, 0x020, dep_ctrl);
 
-    if is_m5 && !is_frag {
-        /* M5 TA event mask: [0, 0, 0, 1 << 62] */
-        put_u64(dst, 0x140, 1u64 << 62);
-    }
+    /* Host-only M5 render kicks leave TA event_mask at 0 */
 
     for (i, binding) in reg_ckpts.iter().enumerate() {
         if let Some((off, ckpt)) = *binding {

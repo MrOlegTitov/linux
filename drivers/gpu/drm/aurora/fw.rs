@@ -497,6 +497,8 @@ struct ClassicTxState {
 
 struct SksmTxState {
     work_prod: [u32; 12],
+    work_states: [*mut FwRingState; 12],
+    work_rings: [*mut SksmWorkSlot; 12],
     devctl_prod: u32,
     queue_submitted: [u32; 128],
     owner_submitted: [u32; 128],
@@ -695,6 +697,8 @@ impl Firmware {
                 }),
                 sksm_tx <- new_mutex!(SksmTxState {
                     work_prod: [0; 12],
+                    work_states: [core::ptr::null_mut(); 12],
+                    work_rings: [core::ptr::null_mut(); 12],
                     devctl_prod: 1,
                     queue_submitted: [0; 128],
                     owner_submitted: [0; 128],
@@ -933,6 +937,11 @@ impl Firmware {
             // SAFETY: `priv_cluster` is `0x180000` bytes; M5 `status_config` starts at `0x00ea80`.
             let sc_ptr = unsafe { priv_cluster.cpu.add(0x00ea80) };
             self.m5_status_cfg_cpu.store(sc_ptr as usize as u64, Ordering::Release);
+        }
+        {
+            let mut tx = self.sksm_tx.lock();
+            tx.work_states = data.work_states;
+            tx.work_rings = data.work_rings;
         }
 
         Ok(OwnedInitData {
@@ -1915,8 +1924,14 @@ impl Firmware {
             put_u64(buf, 0xe08 + d * 8, t);
             put_u64(buf, 0xe20 + d * 8, tx.dm_submitted[d]);
             put_u64(buf, 0xe00, tx.intervals);
+            /* Clean only the 6 modified 64-byte cache lines instead of the full 0xe40 table */
+            shim::clean_range(qos_cpu.add((q * 8) & !63), 64);
+            shim::clean_range(qos_cpu.add((0x400 + q * 4) & !63), 64);
+            shim::clean_range(qos_cpu.add((0x600 + o * 4) & !63), 64);
+            shim::clean_range(qos_cpu.add((0x800 + o * 8) & !63), 64);
+            shim::clean_range(qos_cpu.add((0xc00 + o * 4) & !63), 64);
+            shim::clean_range(qos_cpu.add(0xe00), 64);
         }
-        shim::clean_range(qos_cpu, 0xe40);
         shim::dsb_sy();
     }
 
@@ -2018,7 +2033,7 @@ impl Firmware {
             } else {
                 0
             };
-            dev_info!(
+            dev_dbg!(
                 dev,
                 "m5 compute kick qid={} prio={} tag={:#x} payload={:#x} core_pwr={:#x}\n",
                 qid, prio, tag, payload, core_pwr,
@@ -2076,14 +2091,12 @@ impl Firmware {
             return Err(EINVAL);
         }
         let ch = (prio as usize) * 3 + (dm as usize);
-        let store = self.init_store.lock();
-        let owned = store.as_ref().ok_or(ENODEV)?;
-        let st = owned.data.work_states[ch];
-        let ring = owned.data.work_rings[ch];
+        let mut tx = self.sksm_tx.lock();
+        let st = tx.work_states[ch];
+        let ring = tx.work_rings[ch];
         if st.is_null() || ring.is_null() {
             return Err(ENODEV);
         }
-        let mut tx = self.sksm_tx.lock();
         let prod = tx.work_prod[ch] & 0xff;
         // SAFETY: `prod < 256` inside 256-slot SKSM work ring.
         unsafe {
@@ -2184,13 +2197,13 @@ impl Firmware {
         if !prev.is_null() {
             shim::clpc_set_effort(prev, core::ptr::null_mut());
         }
-        if !ctx.is_null()
-            && self.spec.sched_tier == kernel::uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL200
-        {
+        if !ctx.is_null() && !self.spec.is_classic() {
             let pol = self.sksm_policy_cpu.load(Ordering::Acquire) as usize as *mut u8;
             if !pol.is_null() {
-                // SAFETY: SKSM HAL200 `RegionC` is 16 KiB; `effort` + `unk_e8` sit at `+0xe4`.
-                let effort_ptr = unsafe { pol.add(0xe4) };
+                /* SKSM RegionC live effort + override words: +0xe4/+0xe8 on HAL200, +0xe8/+0xec on HAL300 (M5). */
+                let effort_off: usize = if self.spec.is_m5_family() { 0xe8 } else { 0xe4 };
+                // SAFETY: SKSM `RegionC` is >= 0xe60 bytes (`0x1ca0` on M5).
+                let effort_ptr = unsafe { pol.add(effort_off) };
                 shim::clpc_set_effort(ctx, effort_ptr);
             }
         }
@@ -2526,6 +2539,58 @@ impl Firmware {
         Ok(())
     }
 
+    /// Fast host-only M5 render pair advance: writes KSM advance (FS then TA)
+    /// under `G17_GATING_HOLD`, confirms SGX power via ordered MMIO readback and
+    /// verifies both TA and FS stamps still lag `prev_target`.
+    /// Returns `Ok(true)` if hardware absorbed the kick directly (skip outer work
+    /// ring + mailbox doorbell), or `Ok(false)` if the caller must fall back to
+    /// outer work ring + doorbell (the KSM advance itself was already written).
+    pub(crate) fn sksm_try_advance_m5_render_pair(
+        &self,
+        fs_qid: u32,
+        ta_qid: u32,
+        fs_stamp_cpu: *mut u8,
+        ta_stamp_cpu: *mut u8,
+        prev_target: u32,
+    ) -> Result<bool> {
+        if fs_qid >= 128 || ta_qid >= 128 || fs_qid == ta_qid {
+            return Err(EINVAL);
+        }
+        if self.sgx_base.is_null() || self.sgx_size <= 0xe01004 {
+            return Err(ENODEV);
+        }
+        let _tx = self.sksm_tx.lock();
+        // SAFETY: bounds checked above (`sgx_size > 0xe01004`); stamp pointers are coherent DMA cells.
+        unsafe {
+            let gating_ptr = self.sgx_base.add(regs::SGX_G17_GATING_CTRL).cast::<u32>();
+            if !self.m5_gating_held.load(Ordering::Acquire) {
+                let g0 = core::ptr::read_volatile(gating_ptr);
+                core::ptr::write_volatile(gating_ptr, g0 | 0x4);
+                let _ = core::ptr::read_volatile(gating_ptr);
+                self.m5_gating_held.store(true, Ordering::Release);
+            }
+            let wr64 = |off: usize, val: u64| {
+                core::ptr::write_volatile(self.sgx_base.add(off).cast::<u64>(), val);
+            };
+            for qid in [fs_qid, ta_qid] {
+                let tag = 0x0020_0800_0002_1008u64 | ((qid as u64) << 44);
+                wr64(0x4090, tag + 0x10);
+                wr64(0x4098, 1);
+            }
+            shim::dsb_sy();
+            let core_pwr = core::ptr::read_volatile(self.sgx_base.add(0xe01000).cast::<u32>());
+            shim::dsb_sy();
+            if (core_pwr & 0xf) == 0 {
+                return Ok(false);
+            }
+            shim::flush_inval_range(fs_stamp_cpu, 64);
+            shim::flush_inval_range(ta_stamp_cpu, 64);
+            let fs_st = u32::from_le(core::ptr::read_volatile(fs_stamp_cpu.cast::<u32>()));
+            let ta_st = u32::from_le(core::ptr::read_volatile(ta_stamp_cpu.cast::<u32>()));
+            Ok(fs_st < prev_target && ta_st < prev_target)
+        }
+    }
+
     /// Atomically publish a G17P render outer pair (FS on `dm=1`, TA on `dm=0`):
     /// write both `SksmWorkSlot` bodies before advancing FS producer then TA producer.
     #[allow(clippy::too_many_arguments)]
@@ -2546,16 +2611,14 @@ impl Firmware {
         }
         let ch_ta = (prio as usize) * 3;
         let ch_fs = ch_ta + 1;
-        let store = self.init_store.lock();
-        let owned = store.as_ref().ok_or(ENODEV)?;
-        let st_fs = owned.data.work_states[ch_fs];
-        let ring_fs = owned.data.work_rings[ch_fs];
-        let st_ta = owned.data.work_states[ch_ta];
-        let ring_ta = owned.data.work_rings[ch_ta];
+        let mut tx = self.sksm_tx.lock();
+        let st_fs = tx.work_states[ch_fs];
+        let ring_fs = tx.work_rings[ch_fs];
+        let st_ta = tx.work_states[ch_ta];
+        let ring_ta = tx.work_rings[ch_ta];
         if st_fs.is_null() || ring_fs.is_null() || st_ta.is_null() || ring_ta.is_null() {
             return Err(ENODEV);
         }
-        let mut tx = self.sksm_tx.lock();
         let p_fs = tx.work_prod[ch_fs] & 0xff;
         let n_fs = (p_fs + 1) & 0xff;
         let p_ta = tx.work_prod[ch_ta] & 0xff;
@@ -2612,14 +2675,12 @@ impl Firmware {
             return Err(EINVAL);
         }
         let ch = (prio as usize) * 3 + 2; /* shared Compute outer ring */
-        let store = self.init_store.lock();
-        let owned = store.as_ref().ok_or(ENODEV)?;
-        let st = owned.data.work_states[ch];
-        let ring = owned.data.work_rings[ch];
+        let mut tx = self.sksm_tx.lock();
+        let st = tx.work_states[ch];
+        let ring = tx.work_rings[ch];
         if st.is_null() || ring.is_null() {
             return Err(ENODEV);
         }
-        let mut tx = self.sksm_tx.lock();
         let p0 = tx.work_prod[ch] & 0xff;
         let p1 = (p0 + 1) & 0xff;
         let next = (p0 + 2) & 0xff;

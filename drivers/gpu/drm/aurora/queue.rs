@@ -533,6 +533,7 @@ pub(crate) struct SksmRenderGraph {
     fs_item_prod: u32,
     submitted: u64,
     m5_installed: bool,
+    aux_fb_dirty: [bool; SKSM_RENDER_SLOTS],
 }
 
 impl SksmRenderGraph {
@@ -592,6 +593,7 @@ impl SksmRenderGraph {
             self.needs_reconfig = true;
             self.mapped_asid = vm.asid;
         }
+        self.aux_fb_dirty = [true; SKSM_RENDER_SLOTS];
         self.mapped_vm_id = vm.id;
         Ok(())
     }
@@ -1044,6 +1046,7 @@ impl SksmRenderGraph {
                     fs_item_prod: 0,
                     submitted: 0,
                     m5_installed: false,
+                    aux_fb_dirty: [true; SKSM_RENDER_SLOTS],
                 },
                 GFP_KERNEL,
             )?)
@@ -2065,7 +2068,7 @@ impl Queue {
                         self.fw.sksm_submit_m5_compute(self.qid, sc.kick_gva, prio, is_first, true)?;
                         self.fw.note_m5_submission_history(1);
                         self.fw.ring_sksm_mailbox_doorbell(2, prio)?;
-                        if is_first {
+                        if is_first && crate::module_parameters::debug_mask.value() != 0 {
                             let mut st_val = 0u32;
                             for _ in 0..200 {
                                 // SAFETY: `support.cpu + SKSM_SUPPORT_STAMP_OFF` is a valid u32 cell.
@@ -2529,15 +2532,18 @@ impl Queue {
 
                 let num_clusters: u32 = self.num_clusters;
 
-                /* Clear per-pass TA & FS status words, aux_fb (32 KiB), and write viewport words */
+                /* Clear per-pass TA & FS status words, scrub 32 KiB aux_fb only on fresh/VM-switched slot, and write viewport */
                 // SAFETY: offsets lie inside `SKSM_STATE_SLOT_STRIDE` (`0x18000`) of `state_obj`.
                 unsafe {
                     core::ptr::write_bytes(sr.state_obj.cpu.add(state_off + 0x4000), 0, 64);
                     core::ptr::write_bytes(sr.state_obj.cpu.add(state_off + 0x8000), 0, 64);
-                    core::ptr::write_bytes(sr.state_obj.cpu.add(state_off + 0xc000), 0, 0x8000);
                     sr.state_obj.clean_range(state_off + 0x4000, 64);
                     sr.state_obj.clean_range(state_off + 0x8000, 64);
-                    sr.state_obj.clean_range(state_off + 0xc000, 0x8000);
+                    if sr.aux_fb_dirty[rslot] {
+                        core::ptr::write_bytes(sr.state_obj.cpu.add(state_off + 0xc000), 0, 0x8000);
+                        sr.state_obj.clean_range(state_off + 0xc000, 0x8000);
+                        sr.aux_fb_dirty[rslot] = false;
+                    }
                     if !is_m5 {
                         let vp = core::slice::from_raw_parts_mut(sr.state_obj.cpu.add(state_off + 0x900), 0x28);
                         cmd::encode_sksm_viewport(vp, cmd.render.width_px.max(1), cmd.render.height_px.max(1), 0x0c00);
@@ -2590,14 +2596,24 @@ impl Queue {
 
                 let target_stamp = (stamp_val as u32).wrapping_mul(0x100);
                 let prev_target = target_stamp.wrapping_sub(0x100);
-                // SAFETY: `fs_support.cpu + SKSM_SUPPORT_STAMP_OFF` is a valid u32 cell.
-                let cur_fs_st = unsafe {
+                // SAFETY: `fs_support.cpu` & `ta_support.cpu` + `SKSM_SUPPORT_STAMP_OFF` are valid u32 cells.
+                let (cur_fs_st, cur_ta_st) = unsafe {
                     shim::flush_inval_range(sr.fs_support.cpu.add(SKSM_SUPPORT_STAMP_OFF), 64);
-                    u32::from_le(core::ptr::read_volatile(
+                    let fs_s = u32::from_le(core::ptr::read_volatile(
                         sr.fs_support.cpu.add(SKSM_SUPPORT_STAMP_OFF).cast::<u32>(),
-                    ))
+                    ));
+                    let ta_s = if is_m5 && ordinal > 0 && fs_s < prev_target {
+                        shim::flush_inval_range(sr.ta_support.cpu.add(SKSM_SUPPORT_STAMP_OFF), 64);
+                        u32::from_le(core::ptr::read_volatile(
+                            sr.ta_support.cpu.add(SKSM_SUPPORT_STAMP_OFF).cast::<u32>(),
+                        ))
+                    } else {
+                        prev_target
+                    };
+                    (fs_s, ta_s)
                 };
                 let fragment_busy = ordinal > 0 && cur_fs_st < prev_target;
+                let m5_pair_busy = is_m5 && fragment_busy && cur_ta_st < prev_target;
                 let tx = (cmd.render.width_px.max(1) as u64).div_ceil(32);
                 let ty = (cmd.render.height_px.max(1) as u64).div_ceil(32);
                 let mt_x = tx.div_ceil(4).next_multiple_of(4);
@@ -2757,6 +2773,17 @@ impl Queue {
 
                 let ke_off = ((kick_ts & 0xff) as usize) * 0x200;
                 let row_qos_class: u8 = if is_m5 { 4 } else { 0x0f };
+                /* Same-pair fragment dependency hazard (M5 / AGX): whenever render B depends
+                 * on render A's fragment output (or overlapping attachments), promote the wait
+                 * onto TA (class 2 on M5) rather than relying on FS-only wait so TA(B) never
+                 * overlaps 3D(A) on the same render pair. Independent passes keep full overlap. */
+                let ta_prev_fs_dep = if ordinal > 0
+                    && (cmd.render.ta_prior_render != 0 || cmd.render.frag_prior_render != 0)
+                {
+                    Some((sr.fs_qid, prev_ts, 2u64))
+                } else {
+                    None
+                };
 
                 if !is_m5 {
                     /* Exact G17P HAL200 sequence:
@@ -2784,7 +2811,7 @@ impl Queue {
                             prio,
                             kick_ts,
                             prev_ts,
-                            Some((sr.ta_qid, kick_ts)),
+                            Some((sr.ta_qid, kick_ts, 1)),
                             fs_desc_fw_va,
                             fs_desc_low_va,
                             sr.fs_qva,
@@ -2809,7 +2836,7 @@ impl Queue {
                             prio,
                             kick_ts,
                             prev_ts,
-                            None,
+                            ta_prev_fs_dep,
                             ta_desc_fw_va,
                             ta_desc_low_va,
                             sr.ta_qva,
@@ -2888,7 +2915,7 @@ impl Queue {
                             prio,
                             kick_ts,
                             prev_ts,
-                            None,
+                            ta_prev_fs_dep,
                             ta_desc_fw_va,
                             ta_desc_low_va,
                             sr.ta_qva,
@@ -2904,7 +2931,7 @@ impl Queue {
                             prio,
                             kick_ts,
                             prev_ts,
-                            Some((sr.ta_qid, kick_ts)),
+                            Some((sr.ta_qid, kick_ts, 1)),
                             fs_desc_fw_va,
                             fs_desc_low_va,
                             sr.fs_qva,
@@ -2931,32 +2958,54 @@ impl Queue {
                     self.fw.sksm_qos_publish(sr.fs_qid, qos_slot, 1, scheduler_va, row_qos_class, qos_share);
                     self.fw.sksm_qos_publish(sr.ta_qid, qos_slot, 0, scheduler_va, row_qos_class, qos_share);
 
-                    sr.append_ta_item(ta_ann_va);
-                    sr.append_fs_item(fs_ann_va);
-                    self.fw.sksm_submit_m5_render_pair(
-                        sr.fs_qid,
-                        sr.fs_kick_gva,
-                        sr.ta_qid,
-                        sr.ta_kick_gva,
-                        prio,
-                        is_first,
-                        false,
-                    )?;
-                    sr.publish_item_prods();
-                    self.fw.submit_sksm_work_pair_m5(
-                        prio,
-                        sr.fs_qva,
-                        sr.fs_qid,
-                        sr.fs_item_prod as u16,
-                        false,
-                        sr.ta_qva,
-                        sr.ta_qid,
-                        sr.ta_item_prod as u16,
-                        false,
-                    )?;
-                    self.fw.note_m5_submission_history(2);
-                    self.fw.ring_sksm_mailbox_doorbell(2, prio)?;
-                    if is_first {
+                    let host_only_done = if m5_pair_busy && !is_first {
+                        // SAFETY: `fs_support.cpu` & `ta_support.cpu` + `SKSM_SUPPORT_STAMP_OFF` are valid cells.
+                        let (fs_sp, ta_sp) = unsafe {
+                            (
+                                sr.fs_support.cpu.add(SKSM_SUPPORT_STAMP_OFF),
+                                sr.ta_support.cpu.add(SKSM_SUPPORT_STAMP_OFF),
+                            )
+                        };
+                        self.fw.sksm_try_advance_m5_render_pair(
+                            sr.fs_qid,
+                            sr.ta_qid,
+                            fs_sp,
+                            ta_sp,
+                            prev_target,
+                        )?
+                    } else {
+                        self.fw.sksm_submit_m5_render_pair(
+                            sr.fs_qid,
+                            sr.fs_kick_gva,
+                            sr.ta_qid,
+                            sr.ta_kick_gva,
+                            prio,
+                            is_first,
+                            false,
+                        )?;
+                        false
+                    };
+                    if host_only_done {
+                        self.fw.note_m5_submission_history(2);
+                    } else {
+                        sr.append_ta_item(ta_ann_va);
+                        sr.append_fs_item(fs_ann_va);
+                        sr.publish_item_prods();
+                        self.fw.submit_sksm_work_pair_m5(
+                            prio,
+                            sr.fs_qva,
+                            sr.fs_qid,
+                            sr.fs_item_prod as u16,
+                            false,
+                            sr.ta_qva,
+                            sr.ta_qid,
+                            sr.ta_item_prod as u16,
+                            false,
+                        )?;
+                        self.fw.note_m5_submission_history(2);
+                        self.fw.ring_sksm_mailbox_doorbell(2, prio)?;
+                    }
+                    if is_first && crate::module_parameters::debug_mask.value() != 0 {
                         let mut fs_st = 0u32;
                         for _ in 0..200 {
                             // SAFETY: `fs_support.cpu + SKSM_SUPPORT_STAMP_OFF` is a valid u32 cell.
