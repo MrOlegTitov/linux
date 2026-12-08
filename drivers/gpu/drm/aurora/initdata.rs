@@ -276,16 +276,48 @@ static G17P_SEC_CFG: &[(usize, u32, usize)] = &[
 #[derive(Copy, Clone, Default)]
 pub(crate) struct FwBuf {
     pub(crate) cpu: *mut u8,
+    pub(crate) pages_ptr: *const u64,
+    pub(crate) nr_pages: usize,
     pub(crate) dma: u64,
     pub(crate) gpu_va: u64,
     pub(crate) size: usize,
 }
 
 impl FwBuf {
+    pub(crate) const fn empty() -> Self {
+        Self {
+            cpu: core::ptr::null_mut(),
+            pages_ptr: core::ptr::null(),
+            nr_pages: 0,
+            dma: 0,
+            gpu_va: 0,
+            size: 0,
+        }
+    }
+
     #[inline]
     pub(crate) fn as_mut_slice(&self) -> &mut [u8] {
         // SAFETY: `cpu` is a valid coherent allocation of `size` bytes owned by `InitData`.
         unsafe { core::slice::from_raw_parts_mut(self.cpu, self.size) }
+    }
+
+    #[inline]
+    pub(crate) fn pages(&self) -> &[u64] {
+        if self.pages_ptr.is_null() || self.nr_pages == 0 {
+            &[]
+        } else {
+            // SAFETY: `pages_ptr` points into the backing `FwObj::pages` for the lifetime of `InitData`.
+            unsafe { core::slice::from_raw_parts(self.pages_ptr, self.nr_pages) }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn pages_slice(&self, byte_off: usize, byte_len: usize) -> &[u64] {
+        let all = self.pages();
+        let start = byte_off >> PAGE_SHIFT;
+        let count = (byte_len + PAGE_SIZE - 1) >> PAGE_SHIFT;
+        let end = start.saturating_add(count).min(all.len());
+        if start >= end { &[] } else { &all[start..end] }
     }
 }
 
@@ -879,21 +911,20 @@ pub(crate) fn populate_sksm_bundle(
         put_u64(pp, 0x30, c_pages);
 
         if let Some(u) = uat {
-            let _ = u.map_lower_fw_range(LOW_PB_DESCRIPTORS, out.pb_desc.dma, PAGE_SIZE as u64, PTE_GPU_SHARED_RW);
-            let _ = u.map_lower_fw_range(LOW_PAGE_POOL_DESCRIPTORS, out.page_pool_desc.dma, PAGE_SIZE as u64, PTE_GPU_SHARED_RW);
+            let _ = u.map_lower_fw_pages(LOW_PB_DESCRIPTORS, out.pb_desc.pages(), PTE_GPU_SHARED_RW);
+            let _ = u.map_lower_fw_pages(LOW_PAGE_POOL_DESCRIPTORS, out.page_pool_desc.pages(), PTE_GPU_SHARED_RW);
             if is_m5 {
                 for slot in 0..4u64 {
                     let off = slot * 0x2_8000;
-                    let _ = u.map_lower_fw_range(
+                    let _ = u.map_lower_fw_pages(
                         0x70_0184_8000 + off,
-                        out.comp_ring0.dma + off,
-                        0x2_0000,
+                        out.comp_ring0.pages_slice(off as usize, 0x2_0000),
                         PTE_GPU_SHARED_RW,
                     );
                 }
             } else {
-                let _ = u.map_lower_fw_range(LOW_COMPLETION_RINGS[0], out.comp_ring0.dma, out.comp_ring0.size as u64, PTE_GPU_SHARED_RW);
-                let _ = u.map_lower_fw_range(LOW_COMPLETION_RINGS[1], out.comp_ring1.dma, out.comp_ring1.size as u64, PTE_GPU_SHARED_RW);
+                let _ = u.map_lower_fw_pages(LOW_COMPLETION_RINGS[0], out.comp_ring0.pages(), PTE_GPU_SHARED_RW);
+                let _ = u.map_lower_fw_pages(LOW_COMPLETION_RINGS[1], out.comp_ring1.pages(), PTE_GPU_SHARED_RW);
             }
         }
     }
@@ -1157,8 +1188,8 @@ pub(crate) fn populate_classic_bundle(
 
     if let Some(u) = uat {
         if !out.lower_uma.cpu.is_null() && !out.lower_param.cpu.is_null() {
-            let _ = u.map_lower_fw_range(CLASSIC_LOWER_UMA_VA, out.lower_uma.dma, out.lower_uma.size as u64, PTE_GPU_FW_SHARED_RW);
-            let _ = u.map_lower_fw_range(CLASSIC_LOWER_PARAM_VA, out.lower_param.dma, out.lower_param.size as u64, PTE_GPU_FW_SHARED_RW);
+            let _ = u.map_lower_fw_pages(CLASSIC_LOWER_UMA_VA, out.lower_uma.pages(), PTE_GPU_FW_SHARED_RW);
+            let _ = u.map_lower_fw_pages(CLASSIC_LOWER_PARAM_VA, out.lower_param.pages(), PTE_GPU_FW_SHARED_RW);
         }
         if is_mc_hb {
             let _ = u.map_kernel_fw_range(scratch_va - spec.ttb1_base, sgx_base_pa + 0xd6_0000, 0x14000, PTE_FW_SHARED_RW);

@@ -120,16 +120,12 @@ impl SksmComputeGraph {
             return Ok(());
         }
         if !self.is_m5 {
-            vm.map_internal_contig(self.kick_gva, self.kick_ring.dma, self.kick_ring.size as u64)?;
-            vm.map_internal_contig(
-                self.desc_gva,
-                self.descriptors.dma,
-                self.descriptors.size as u64,
-            )?;
+            vm.map_internal_pages(self.kick_gva, &self.kick_ring.pages)?;
+            vm.map_internal_pages(self.desc_gva, &self.descriptors.pages)?;
         }
-        vm.map_internal_contig(self.preempt_gva, self.preempt.dma, self.preempt.size as u64)?;
-        vm.map_internal_contig(self.usage_gva, self.usage.dma, self.usage.size as u64)?;
-        vm.map_internal_contig(self.operand_gva, self.operand.dma, self.operand.size as u64)?;
+        vm.map_internal_pages(self.preempt_gva, &self.preempt.pages)?;
+        vm.map_internal_pages(self.usage_gva, &self.usage.pages)?;
+        vm.map_internal_pages(self.operand_gva, &self.operand.pages)?;
         let pages = gem::bo_dma_pages(&self._pool_bo, bound_dev, 0, self.pool_bytes as u64, false)?;
         vm.map_internal_pages(self.pool_gva, &pages)?;
         if self.mapped_asid != vm.asid {
@@ -198,12 +194,12 @@ impl SksmComputeGraph {
 
         let kick_ring = fw.alloc_fw_obj_with_lower(0x20000, kick_gva)?;
         if !is_m5 {
-            vm.map_internal_contig(kick_gva, kick_ring.dma, kick_ring.size as u64)?;
+            vm.map_internal_pages(kick_gva, &kick_ring.pages)?;
         }
 
         let descriptors = fw.alloc_fw_obj_with_lower(SKSM_COMP_SLOTS * SKSM_COMP_DESC_STRIDE, desc_gva)?;
         if !is_m5 {
-            vm.map_internal_contig(desc_gva, descriptors.dma, descriptors.size as u64)?;
+            vm.map_internal_pages(desc_gva, &descriptors.pages)?;
         }
 
         let graph = fw.alloc_fw_obj(0xc000, false)?;
@@ -212,14 +208,14 @@ impl SksmComputeGraph {
         let ctx_state = fw.alloc_fw_obj(0xc000, false)?;
 
         let preempt = fw.alloc_fw_obj_with_lower(0x4000, preempt_gva)?;
-        vm.map_internal_contig(preempt_gva, preempt.dma, preempt.size as u64)?;
+        vm.map_internal_pages(preempt_gva, &preempt.pages)?;
 
         let usage = fw.alloc_fw_obj_with_lower(PAGE_SIZE, usage_gva)?;
-        vm.map_internal_contig(usage_gva, usage.dma, usage.size as u64)?;
+        vm.map_internal_pages(usage_gva, &usage.pages)?;
 
         let operand_bytes: usize = if is_m5 { 0x44000 } else { 0x14000 };
         let operand = fw.alloc_fw_obj_with_lower(operand_bytes, operand_gva)?;
-        vm.map_internal_contig(operand_gva, operand.dma, operand.size as u64)?;
+        vm.map_internal_pages(operand_gva, &operand.pages)?;
 
         let context_high = if is_m5 {
             None
@@ -449,7 +445,7 @@ impl SksmComputeGraph {
         unsafe {
             core::ptr::write_volatile(self.graph.cpu.add(off).cast::<u64>(), item_va.to_le());
         }
-        self.graph.clean_range(off & !63, 64);
+        self.graph.clean_range_nodsb(off & !63, 64);
         self.item_prod = (self.item_prod + 1) % SKSM_ITEM_RING_ENTRIES;
     }
 
@@ -542,29 +538,16 @@ impl SksmRenderGraph {
             return Ok(());
         }
         if !self.is_m5 {
-            vm.map_internal_contig(
-                self.ta_kick_gva,
-                self.ta_kick_ring.dma,
-                self.ta_kick_ring.size as u64,
-            )?;
-            vm.map_internal_contig(
-                self.fs_kick_gva,
-                self.fs_kick_ring.dma,
-                self.fs_kick_ring.size as u64,
-            )?;
-            vm.map_internal_contig(
-                self.desc_gva,
-                self.descriptors.dma,
-                self.descriptors.size as u64,
-            )?;
+            vm.map_internal_pages(self.ta_kick_gva, &self.ta_kick_ring.pages)?;
+            vm.map_internal_pages(self.fs_kick_gva, &self.fs_kick_ring.pages)?;
+            vm.map_internal_pages(self.desc_gva, &self.descriptors.pages)?;
         }
-        vm.map_internal_contig(self.state_gva, self.state_obj.dma, self.state_obj.size as u64)?;
-        vm.map_internal_contig(
+        vm.map_internal_pages(self.state_gva, &self.state_obj.pages)?;
+        vm.map_internal_pages(
             self.pb_page_list_client,
-            self.pb_graph.dma + 0x8000,
-            self.pb_page_bytes,
+            self.pb_graph.pages_slice(0x8000, self.pb_page_bytes as usize),
         )?;
-        vm.map_internal_contig(self.metrics_client_gva, self.metrics.dma, PAGE_SIZE as u64)?;
+        vm.map_internal_pages(self.metrics_client_gva, &self.metrics.pages)?;
         let pb_aux_pages = gem::bo_dma_pages(&self._pb_aux_bo, bound_dev, 0, 0x18000, false)?;
         vm.map_internal_pages(self.pb_scratch_gva, &pb_aux_pages[..4])?;
         vm.map_internal_pages(self.pb_discard_gva, &pb_aux_pages[4..6])?;
@@ -577,11 +560,7 @@ impl SksmRenderGraph {
             let sl = &tvb_pages[i * pages_per_tvb_blk..(i + 1) * pages_per_tvb_blk];
             vm.map_internal_pages(bva, sl)?;
         }
-        vm.map_internal_contig(
-            self.target_rec_gva,
-            self.target_rec.dma,
-            self.target_rec.size as u64,
-        )?;
+        vm.map_internal_pages(self.target_rec_gva, &self.target_rec.pages)?;
         let target_pages =
             gem::bo_dma_pages(&self._target_bo, bound_dev, 0, self.target_bytes as u64, false)?;
         vm.map_internal_pages(self.tpc_gva, &target_pages)?;
@@ -680,11 +659,11 @@ impl SksmRenderGraph {
 
             let ta_kick_ring = fw.alloc_fw_obj_with_lower(0x20000, ta_kick_gva)?;
             if !is_m5 {
-                vm.map_internal_contig(ta_kick_gva, ta_kick_ring.dma, ta_kick_ring.size as u64)?;
+                vm.map_internal_pages(ta_kick_gva, &ta_kick_ring.pages)?;
             }
             let fs_kick_ring = fw.alloc_fw_obj_with_lower(0x20000, fs_kick_gva)?;
             if !is_m5 {
-                vm.map_internal_contig(fs_kick_gva, fs_kick_ring.dma, fs_kick_ring.size as u64)?;
+                vm.map_internal_pages(fs_kick_gva, &fs_kick_ring.pages)?;
             }
 
             let descriptors = fw.alloc_fw_obj_with_lower(
@@ -692,7 +671,7 @@ impl SksmRenderGraph {
                 desc_gva,
             )?;
             if !is_m5 {
-                vm.map_internal_contig(desc_gva, descriptors.dma, descriptors.size as u64)?;
+                vm.map_internal_pages(desc_gva, &descriptors.pages)?;
             }
 
             let queues = fw.alloc_fw_obj(0x1c000, false)?;
@@ -706,17 +685,18 @@ impl SksmRenderGraph {
                 SKSM_RENDER_SLOTS * SKSM_STATE_SLOT_STRIDE,
                 state_gva,
             )?;
-            vm.map_internal_contig(state_gva, state_obj.dma, state_obj.size as u64)?;
+            vm.map_internal_pages(state_gva, &state_obj.pages)?;
 
             /* Parameter Buffer Graph + compact aliases for page_list, metrics, scratch, discard */
             let pb_bytes: usize = if is_m5 { 0xc000 } else { 0x48000 };
             let pb_page_bytes: u64 = if is_m5 { 0x4000 } else { 0x10000 };
             let pb_graph = fw.alloc_fw_obj(pb_bytes, true)?;
-            vm.map_internal_contig(pb_page_list_client, pb_graph.dma + 0x8000, pb_page_bytes)?;
-            fw.map_lower_contig(pb_page_list_client, pb_graph.dma + 0x8000, pb_page_bytes)?;
+            let pb_pages_sl = pb_graph.pages_slice(0x8000, pb_page_bytes as usize);
+            vm.map_internal_pages(pb_page_list_client, pb_pages_sl)?;
+            fw.map_lower_pages(pb_page_list_client, pb_pages_sl)?;
 
             let metrics = fw.alloc_fw_obj_with_lower(PAGE_SIZE, metrics_client_gva)?;
-            vm.map_internal_contig(metrics_client_gva, metrics.dma, PAGE_SIZE as u64)?;
+            vm.map_internal_pages(metrics_client_gva, &metrics.pages)?;
 
             let pb_aux_bo = gem::create_internal_bo(ddev, 0x18000, false)?; /* 64K scratch + 32K discard */
             let pb_aux_pages = gem::bo_dma_pages(&pb_aux_bo, bound_dev, 0, 0x18000, false)?;
@@ -770,7 +750,7 @@ impl SksmRenderGraph {
                 SKSM_RENDER_SLOTS * SKSM_TARGET_REC_STRIDE,
                 target_gva,
             )?;
-            vm.map_internal_contig(target_gva, target_rec.dma, target_rec.size as u64)?;
+            vm.map_internal_pages(target_gva, &target_rec.pages)?;
             let target_rec_gva = target_gva;
 
             let tpc_gva = target_gva + (SKSM_RENDER_SLOTS * SKSM_TARGET_REC_STRIDE) as u64;
@@ -1493,6 +1473,9 @@ impl Queue {
             stack_wait[..stack_wait_len].iter().flatten(),
             heap_wait.iter(),
         ) {
+            if shim::fence_is_signaled(f.raw()) {
+                continue;
+            }
             // SAFETY: `f.raw()` is a live referenced `struct dma_fence`.
             let ret = unsafe {
                 bindings::dma_fence_wait_timeout(
@@ -1633,6 +1616,23 @@ impl Queue {
             let kick_id = g.kick_seq;
 
             let fence = if is_compute {
+                if !self.spec.is_classic() && cmd.compute.prior_render != 0 {
+                    if let Some(rf) = self.render_stamp_slot.latest_pending() {
+                        if !shim::fence_is_signaled(rf.raw()) {
+                            // SAFETY: `rf.raw()` is a live referenced `struct dma_fence`.
+                            let ret = unsafe {
+                                bindings::dma_fence_wait_timeout(
+                                    rf.raw(),
+                                    true,
+                                    bindings::__msecs_to_jiffies(wait_ms) as isize,
+                                )
+                            };
+                            if ret <= 0 {
+                                return Err(if ret < 0 { Error::from_errno(ret as i32) } else { ETIMEDOUT });
+                            }
+                        }
+                    }
+                }
                 if !self.spec.is_classic() && g.sksm_compute.is_none() {
                     g.sksm_compute = Some(SksmComputeGraph::checkout_or_create(
                         ddev,
@@ -1785,19 +1785,6 @@ impl Queue {
                         return Err(EIO);
                     }
                 } else {
-                    /* Cross-engine ordering: if compute waits on prior render, sync before kick */
-                    if cmd.compute.prior_render != 0 {
-                        if let Some(rf) = self.render_stamp_slot.latest_pending() {
-                            // SAFETY: `rf.raw()` is a live referenced `struct dma_fence`.
-                            let _ = unsafe {
-                                bindings::dma_fence_wait_timeout(
-                                    rf.raw(),
-                                    true,
-                                    bindings::__msecs_to_jiffies(5000) as isize,
-                                )
-                            };
-                        }
-                    }
                     /* SKSM Compute (G17P HAL200 / M5 HAL300) */
                     let sc: &mut SksmComputeGraph = &mut **g.sksm_compute.as_mut().ok_or(ENODEV)?;
                     let is_m5 = sc.is_m5;
@@ -1896,12 +1883,12 @@ impl Queue {
                         let wn_cnt = sc.ctx_state.cpu.add(0x8000).cast::<u32>();
                         let nv = u32::from_le(core::ptr::read_volatile(wn_cnt)).wrapping_add(1);
                         core::ptr::write_volatile(wn_cnt, nv.to_le());
-                        sc.ctx_state.clean_range(0x8000, 64);
+                        sc.ctx_state.clean_range_nodsb(0x8000, 64);
 
                         let fp = sc.fl_state.cpu.cast::<u64>();
                         let fv = u64::from_le(core::ptr::read_volatile(fp)).wrapping_add(1);
                         core::ptr::write_volatile(fp, fv.to_le());
-                        sc.fl_state.clean_range(0, 64);
+                        sc.fl_state.clean_range_nodsb(0, 64);
                     }
 
                     let cargs = SksmComputeArgs {
@@ -1944,7 +1931,7 @@ impl Queue {
                             cmd::encode_sksm_compute_g17p(dst, &cargs);
                         }
                     }
-                    sc.descriptors.clean_range(desc_off, 0x1000);
+                    sc.descriptors.clean_range_nodsb(desc_off, 0x1000);
 
                     /* Write 0x200-byte KickEntry at kick_ring[kick_ts & 0xff] */
                     let ke_off = ((kick_ts & 0xff) as usize) * 0x200;
@@ -1965,37 +1952,39 @@ impl Queue {
                             is_m5,
                         );
                     }
-                    sc.kick_ring.clean_range(ke_off, 0x200);
+                    sc.kick_ring.clean_range_nodsb(ke_off, 0x200);
 
-                    /* Write QueueConfig & Announce/Notification records */
+                    /* Write QueueConfig (only when needed) & Announce/Notification records */
                     // SAFETY: `rec_off + 0x1000 <= records.size`.
                     unsafe {
                         let rbase = sc.records.cpu.add(rec_off);
-                        let cfg = core::slice::from_raw_parts_mut(rbase, 0xc0);
-                        cmd::encode_sksm_queue_config(
-                            cfg,
-                            sc.kick_gva,
-                            sc.kick_ring.gpu_va,
-                            self.qid,
-                            !is_m5 && is_first,
-                            prio,
-                            2, /* Compute */
-                            policy,
-                            self.vm.asid,
-                            sc.fl_ctrl.gpu_va,
-                            1,
-                            sc.fl_slot,
-                            scheduler_va,
-                            qos_slot,
-                            is_first,
-                            1,
-                            0,
-                            u64::MAX,
-                            u32::MAX,
-                            u32::MAX,
-                            if is_m5 && is_first { Some(prev_ts) } else { None },
-                            is_first,
-                        );
+                        if is_m5 || emit_cfg {
+                            let cfg = core::slice::from_raw_parts_mut(rbase, 0xc0);
+                            cmd::encode_sksm_queue_config(
+                                cfg,
+                                sc.kick_gva,
+                                sc.kick_ring.gpu_va,
+                                self.qid,
+                                !is_m5 && is_first,
+                                prio,
+                                2, /* Compute */
+                                policy,
+                                self.vm.asid,
+                                sc.fl_ctrl.gpu_va,
+                                1,
+                                sc.fl_slot,
+                                scheduler_va,
+                                qos_slot,
+                                is_first,
+                                1,
+                                0,
+                                u64::MAX,
+                                u32::MAX,
+                                u32::MAX,
+                                if is_m5 && is_first { Some(prev_ts) } else { None },
+                                is_first,
+                            );
+                        }
                         if is_m5 {
                             let notif = core::slice::from_raw_parts_mut(rbase.add(0x800), 0x40);
                             cmd::encode_sksm_kick_predecessor(notif, self.qid, kick_ts);
@@ -2008,10 +1997,12 @@ impl Queue {
                             }
                         }
                     }
-                    sc.records.clean_range(rec_off, 0xc0);
-                    sc.records.clean_range(rec_off + 0x800, 0x40);
+                    if is_m5 || emit_cfg {
+                        sc.records.clean_range_nodsb(rec_off, 0xc0);
+                    }
+                    sc.records.clean_range_nodsb(rec_off + 0x800, 0x40);
                     if !is_m5 && is_first {
-                        sc.records.clean_range(rec_off + 0x400, 0x40);
+                        sc.records.clean_range_nodsb(rec_off + 0x400, 0x40);
                     }
 
                     if !is_m5 {
@@ -2134,6 +2125,8 @@ impl Queue {
                 let rw = &pipe.rwork;
                 let target_stamp = (stamp_val as u32).wrapping_mul(0x100);
                 let is_first_r = !pipe.registered;
+                let prev_submitted = pipe.submitted;
+                let prev_fs_target = pipe.last_target;
                 let rslot = (pipe.submitted as usize) % CLASSIC_RENDER_SLOTS;
                 let draw_uuid = (pipe.submitted as u32).wrapping_add(1);
                 pipe.submitted = pipe.submitted.wrapping_add(1);
@@ -2201,7 +2194,7 @@ impl Queue {
                 unsafe {
                     let sc = core::slice::from_raw_parts_mut(acq.scene_cpu, 0x800);
                     cmd::encode_classic_scene(sc, &rrefs, &prefs, self.vm.asid, target_stamp, acq.init_buffer);
-                    shim::clean_range(acq.scene_cpu, 0x800);
+                    shim::clean_range_nodsb(acq.scene_cpu, 0x800);
 
                     let ta_w = core::slice::from_raw_parts_mut(rw.cpu.add(ta_work_off), 0x940);
                     let ta_s = core::slice::from_raw_parts_mut(rw.cpu.add(ta_seq_off), 0x300);
@@ -2210,13 +2203,14 @@ impl Queue {
                     cmd::encode_classic_ta_v26(ta_w, ta_s, is_g15_abi, &rrefs, &prefs, &cmd.render, &geo, self.vm.asid, target_stamp);
                     cmd::encode_classic_fs_v26(fs_w, fs_s, is_g15_abi, &rrefs, &prefs, &cmd.render, &geo, self.vm.asid, target_stamp);
                 }
-                rw.clean_range(ta_work_off, 0x940);
-                rw.clean_range(ta_seq_off, 0x300);
-                rw.clean_range(fs_work_off, 0xca0);
-                rw.clean_range(fs_seq_off, 0x380);
+                rw.clean_range_nodsb(ta_work_off, 0x940);
+                rw.clean_range_nodsb(ta_seq_off, 0x300);
+                rw.clean_range_nodsb(fs_work_off, 0xca0);
+                rw.clean_range_nodsb(fs_seq_off, 0x380);
                 shim::dsb_sy();
 
-                /* Push TA ring entries: [InitBM if first VM render], [optional Compute->TA barrier], ta_work */
+                /* Push TA ring entries: [InitBM if first VM render], [optional FS->TA barrier],
+                 * [optional Compute->TA barrier], ta_work */
                 let mut ta_head = pipe.ta_head;
                 if acq.init_buffer {
                     let idx = (ta_head & 0xff) as usize;
@@ -2227,14 +2221,41 @@ impl Queue {
                             rg.cpu.add(CL_R_TA_RING_OFF + idx * 8).cast::<u64>(),
                             (acq.scene_fw + 0x300).to_le(),
                         );
-                        rg.clean_range(CL_R_TA_RING_OFF + idx * 8, 64);
+                        rg.clean_range_nodsb(CL_R_TA_RING_OFF + idx * 8, 64);
                     }
                 }
+                if cmd.render.ta_prior_render != 0 && prev_submitted > 0 && prev_fs_target != 0 {
+                    // SAFETY: `ta_bar_off + 0x40 <= CL_R_WORK_TOTAL_BYTES`.
+                    unsafe {
+                        let bd = core::slice::from_raw_parts_mut(rw.cpu.add(ta_bar_off), 0x40);
+                        cmd::encode_classic_barrier(
+                            bd,
+                            rrefs.fw_stamp[1],
+                            prev_fs_target,
+                            pipe.fs_event_id,
+                            target_stamp,
+                            true,
+                        );
+                    }
+                    rw.clean_range_nodsb(ta_bar_off, 0x40);
+                    let idx = (ta_head & 0xff) as usize;
+                    ta_head = (ta_head + 1) & 0xff;
+                    // SAFETY: inside `CL_R_TA_RING_OFF`.
+                    unsafe {
+                        core::ptr::write_volatile(
+                            rg.cpu.add(CL_R_TA_RING_OFF + idx * 8).cast::<u64>(),
+                            (rw.gpu_va + ta_bar_off as u64).to_le(),
+                        );
+                        rg.clean_range_nodsb(CL_R_TA_RING_OFF + idx * 8, 64);
+                    }
+                }
+                let mut ta_waited_compute = false;
                 if cmd.render.ta_prior_compute != 0 {
                     if let Some((comp_fw_stamp_va, comp_target, comp_ev)) = comp_bar {
-                        // SAFETY: `ta_bar_off + 0x40 <= CL_R_WORK_TOTAL_BYTES`.
+                        let ta_comp_bar_off = ta_bar_off + 0x40;
+                        // SAFETY: `ta_comp_bar_off + 0x40 <= CL_R_WORK_TOTAL_BYTES`.
                         unsafe {
-                            let bd = core::slice::from_raw_parts_mut(rw.cpu.add(ta_bar_off), 0x40);
+                            let bd = core::slice::from_raw_parts_mut(rw.cpu.add(ta_comp_bar_off), 0x40);
                             cmd::encode_classic_barrier(
                                 bd,
                                 comp_fw_stamp_va,
@@ -2244,17 +2265,18 @@ impl Queue {
                                 true,
                             );
                         }
-                        rw.clean_range(ta_bar_off, 0x40);
+                        rw.clean_range_nodsb(ta_comp_bar_off, 0x40);
                         let idx = (ta_head & 0xff) as usize;
                         ta_head = (ta_head + 1) & 0xff;
                         // SAFETY: inside `CL_R_TA_RING_OFF`.
                         unsafe {
                             core::ptr::write_volatile(
                                 rg.cpu.add(CL_R_TA_RING_OFF + idx * 8).cast::<u64>(),
-                                (rw.gpu_va + ta_bar_off as u64).to_le(),
+                                (rw.gpu_va + ta_comp_bar_off as u64).to_le(),
                             );
-                            rg.clean_range(CL_R_TA_RING_OFF + idx * 8, 64);
+                            rg.clean_range_nodsb(CL_R_TA_RING_OFF + idx * 8, 64);
                         }
+                        ta_waited_compute = true;
                     }
                 }
                 let ta_idx = (ta_head & 0xff) as usize;
@@ -2266,14 +2288,13 @@ impl Queue {
                         rg.cpu.add(CL_R_TA_RING_OFF + ta_idx * 8).cast::<u64>(),
                         prefs.ta_work.to_le(),
                     );
-                    rg.clean_range(CL_R_TA_RING_OFF + ta_idx * 8, 64);
+                    rg.clean_range_nodsb(CL_R_TA_RING_OFF + ta_idx * 8, 64);
                     shim::dsb_sy();
                     core::ptr::write_volatile(
                         rg.cpu.add(CL_R_TA_QSTATE_OFF + 0x40).cast::<u32>(),
                         ta_head.to_le(),
                     );
                     rg.clean_range(CL_R_TA_QSTATE_OFF, 0x60);
-                    shim::dsb_sy();
                 }
 
                 /* Push FS ring entries: own-TA barrier (scene + 0x340), [optional Compute->FS barrier], fs_work */
@@ -2287,10 +2308,10 @@ impl Queue {
                             rg.cpu.add(CL_R_FS_RING_OFF + idx * 8).cast::<u64>(),
                             (acq.scene_fw + 0x340).to_le(),
                         );
-                        rg.clean_range(CL_R_FS_RING_OFF + idx * 8, 64);
+                        rg.clean_range_nodsb(CL_R_FS_RING_OFF + idx * 8, 64);
                     }
                 }
-                if cmd.render.frag_prior_compute != 0 {
+                if cmd.render.frag_prior_compute != 0 && !ta_waited_compute {
                     if let Some((comp_fw_stamp_va, comp_target, comp_ev)) = comp_bar {
                         // SAFETY: `fs_bar_off + 0x40 <= CL_R_WORK_TOTAL_BYTES`.
                         unsafe {
@@ -2304,7 +2325,7 @@ impl Queue {
                                 true,
                             );
                         }
-                        rw.clean_range(fs_bar_off, 0x40);
+                        rw.clean_range_nodsb(fs_bar_off, 0x40);
                         let idx = (fs_head & 0xff) as usize;
                         fs_head = (fs_head + 1) & 0xff;
                         // SAFETY: inside `CL_R_FS_RING_OFF`.
@@ -2313,7 +2334,7 @@ impl Queue {
                                 rg.cpu.add(CL_R_FS_RING_OFF + idx * 8).cast::<u64>(),
                                 (rw.gpu_va + fs_bar_off as u64).to_le(),
                             );
-                            rg.clean_range(CL_R_FS_RING_OFF + idx * 8, 64);
+                            rg.clean_range_nodsb(CL_R_FS_RING_OFF + idx * 8, 64);
                         }
                     }
                 }
@@ -2326,14 +2347,13 @@ impl Queue {
                         rg.cpu.add(CL_R_FS_RING_OFF + fs_idx * 8).cast::<u64>(),
                         prefs.fs_work.to_le(),
                     );
-                    rg.clean_range(CL_R_FS_RING_OFF + fs_idx * 8, 64);
+                    rg.clean_range_nodsb(CL_R_FS_RING_OFF + fs_idx * 8, 64);
                     shim::dsb_sy();
                     core::ptr::write_volatile(
                         rg.cpu.add(CL_R_FS_QSTATE_OFF + 0x40).cast::<u32>(),
                         fs_head.to_le(),
                     );
                     rg.clean_range(CL_R_FS_QSTATE_OFF, 0x60);
-                    shim::dsb_sy();
                 }
 
                 /* Ring FS channel before TA channel so FS barrier is armed before TA starts */
@@ -2375,6 +2395,24 @@ impl Queue {
                 fence
             } else {
                 /* SKSM Render (G17P HAL200 & M5 HAL300) */
+                /* Cross-engine ordering: if render waits on prior compute, sync before pushing fence */
+                if cmd.render.ta_prior_compute != 0 || cmd.render.frag_prior_compute != 0 {
+                    if let Some(cf) = self.stamp_slot.latest_pending() {
+                        if !shim::fence_is_signaled(cf.raw()) {
+                            // SAFETY: `cf.raw()` is a live referenced `struct dma_fence`.
+                            let ret = unsafe {
+                                bindings::dma_fence_wait_timeout(
+                                    cf.raw(),
+                                    true,
+                                    bindings::__msecs_to_jiffies(wait_ms) as isize,
+                                )
+                            };
+                            if ret <= 0 {
+                                return Err(if ret < 0 { Error::from_errno(ret as i32) } else { ETIMEDOUT });
+                            }
+                        }
+                    }
+                }
                 if g.sksm_render.is_none() {
                     g.sksm_render = Some(SksmRenderGraph::checkout_or_create(
                         ddev,
@@ -2385,19 +2423,6 @@ impl Queue {
                     )?);
                 }
                 let (fence, stamp_val) = self.render_stamp_slot.push(cmd.seq, false)?;
-                /* Cross-engine ordering: if render waits on prior compute, sync before kick */
-                if cmd.render.ta_prior_compute != 0 || cmd.render.frag_prior_compute != 0 {
-                    if let Some(cf) = self.stamp_slot.latest_pending() {
-                        // SAFETY: `cf.raw()` is a live referenced `struct dma_fence`.
-                        let _ = unsafe {
-                            bindings::dma_fence_wait_timeout(
-                                cf.raw(),
-                                true,
-                                bindings::__msecs_to_jiffies(5000) as isize,
-                            )
-                        };
-                    }
-                }
                 let sr: &mut SksmRenderGraph = &mut **g.sksm_render.as_mut().ok_or(ENODEV)?;
                 let is_m5 = sr.is_m5;
                 let prio: u8 = 2;
@@ -2537,22 +2562,22 @@ impl Queue {
                 unsafe {
                     core::ptr::write_bytes(sr.state_obj.cpu.add(state_off + 0x4000), 0, 64);
                     core::ptr::write_bytes(sr.state_obj.cpu.add(state_off + 0x8000), 0, 64);
-                    sr.state_obj.clean_range(state_off + 0x4000, 64);
-                    sr.state_obj.clean_range(state_off + 0x8000, 64);
+                    sr.state_obj.clean_range_nodsb(state_off + 0x4000, 64);
+                    sr.state_obj.clean_range_nodsb(state_off + 0x8000, 64);
                     if sr.aux_fb_dirty[rslot] {
                         core::ptr::write_bytes(sr.state_obj.cpu.add(state_off + 0xc000), 0, 0x8000);
-                        sr.state_obj.clean_range(state_off + 0xc000, 0x8000);
+                        sr.state_obj.clean_range_nodsb(state_off + 0xc000, 0x8000);
                         sr.aux_fb_dirty[rslot] = false;
                     }
                     if !is_m5 {
                         let vp = core::slice::from_raw_parts_mut(sr.state_obj.cpu.add(state_off + 0x900), 0x28);
                         cmd::encode_sksm_viewport(vp, cmd.render.width_px.max(1), cmd.render.height_px.max(1), 0x0c00);
-                        sr.state_obj.clean_range(state_off + 0x900, 0x40);
+                        sr.state_obj.clean_range_nodsb(state_off + 0x900, 0x40);
                     } else if num_clusters <= 4 {
                         let vp_off = if num_clusters == 4 { 0x1000 } else { 0x9c0 };
                         let vp = core::slice::from_raw_parts_mut(sr.state_obj.cpu.add(state_off + vp_off), 0x28);
                         cmd::encode_sksm_viewport(vp, cmd.render.width_px.max(1), cmd.render.height_px.max(1), 0x3000);
-                        sr.state_obj.clean_range(state_off + vp_off, 0x40);
+                        sr.state_obj.clean_range_nodsb(state_off + vp_off, 0x40);
                     }
                 }
 
@@ -2573,8 +2598,8 @@ impl Queue {
                         sr.pb_graph.cpu.add(0x0c).cast::<u32>(),
                         sr.pb_slot.to_le(),
                     );
-                    sr.pb_graph.clean_range(scene_off, 0x80);
-                    sr.pb_graph.clean_range(0, 64);
+                    sr.pb_graph.clean_range_nodsb(scene_off, 0x80);
+                    sr.pb_graph.clean_range_nodsb(0, 64);
                 }
 
                 let scene_va = pb_va + (scene_off as u64);
@@ -2697,8 +2722,8 @@ impl Queue {
                         cmd::encode_sksm_render_g17p(ta_dst, fs_dst, &rargs)
                     }
                 };
-                sr.descriptors.clean_range(desc_off, 0x1000);
-                sr.descriptors.clean_range(desc_off + 0x4000, 0x3000);
+                sr.descriptors.clean_range_nodsb(desc_off, 0x1000);
+                sr.descriptors.clean_range_nodsb(desc_off + 0x4000, 0x3000);
 
                 /* Write QueueConfig & Announce/Notification records before item publication */
                 let prev_seed = prev_ts | ((pass_seq.wrapping_sub(1) as u64) << 40);
@@ -2769,16 +2794,18 @@ impl Queue {
                         cmd::encode_sksm_kick_announce(fs_a, sr.fs_qid, prio, 1, kick_ts);
                     }
                 }
-                sr.records.clean_range(rec_off, 0x400);
+                sr.records.clean_range_nodsb(rec_off, 0x400);
 
                 let ke_off = ((kick_ts & 0xff) as usize) * 0x200;
                 let row_qos_class: u8 = if is_m5 { 4 } else { 0x0f };
-                /* Same-pair fragment dependency hazard (M5 / AGX): whenever render B depends
-                 * on render A's fragment output (or overlapping attachments), promote the wait
-                 * onto TA (class 2 on M5) rather than relying on FS-only wait so TA(B) never
-                 * overlaps 3D(A) on the same render pair. Independent passes keep full overlap. */
+                /* Same-pair fragment dependency hazard (M5 / AGX): on M5, whenever render B
+                 * depends on render A's fragment output (or overlapping attachments), promote
+                 * the wait onto TA (class 2) so TA(B) never overlaps 3D(A) on the same pair.
+                 * On G17P HAL200, honor split TA vs FS barriers; independent passes always
+                 * keep full TA-over-3D overlap. */
                 let ta_prev_fs_dep = if ordinal > 0
-                    && (cmd.render.ta_prior_render != 0 || cmd.render.frag_prior_render != 0)
+                    && (cmd.render.ta_prior_render != 0
+                        || (is_m5 && cmd.render.frag_prior_render != 0))
                 {
                     Some((sr.fs_qid, prev_ts, 2u64))
                 } else {
@@ -2941,20 +2968,21 @@ impl Queue {
                         let wn_cnt = sr.ctx_state.cpu.add(0x8000).cast::<u32>();
                         let nv = u32::from_le(core::ptr::read_volatile(wn_cnt)).wrapping_add(2);
                         core::ptr::write_volatile(wn_cnt, nv.to_le());
-                        sr.ctx_state.clean_range(0x8000, 64);
+                        sr.ctx_state.clean_range_nodsb(0x8000, 64);
 
                         let fp = sr.fl_state.cpu.cast::<u64>();
                         let fv = u64::from_le(core::ptr::read_volatile(fp)).wrapping_add(2);
                         core::ptr::write_volatile(fp, fv.to_le());
-                        sr.fl_state.clean_range(0, 64);
+                        sr.fl_state.clean_range_nodsb(0, 64);
 
                         let pb_cnt = sr.pb_graph.cpu.add(pb_counter_off).cast::<u32>();
                         let pnv = u32::from_le(core::ptr::read_volatile(pb_cnt)).wrapping_add(1);
                         core::ptr::write_volatile(pb_cnt, pnv.to_le());
-                        sr.pb_graph.clean_range(pb_counter_off, 64);
+                        sr.pb_graph.clean_range_nodsb(pb_counter_off, 64);
                     }
-                    sr.ta_kick_ring.clean_range(ke_off, 0x200);
-                    sr.fs_kick_ring.clean_range(ke_off, 0x200);
+                    sr.ta_kick_ring.clean_range_nodsb(ke_off, 0x200);
+                    sr.fs_kick_ring.clean_range_nodsb(ke_off, 0x200);
+                    shim::dsb_sy();
                     self.fw.sksm_qos_publish(sr.fs_qid, qos_slot, 1, scheduler_va, row_qos_class, qos_share);
                     self.fw.sksm_qos_publish(sr.ta_qid, qos_slot, 0, scheduler_va, row_qos_class, qos_share);
 

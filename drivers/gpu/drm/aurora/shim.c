@@ -9,6 +9,7 @@
 #include <linux/atomic.h>
 #include <linux/delay.h>
 #include <linux/device.h>
+#include <linux/dma-fence.h>
 #include <linux/dma-mapping.h>
 #include <linux/io.h>
 #include <linux/jiffies.h>
@@ -26,6 +27,7 @@
 #include <linux/soc/apple/mailbox.h>
 #include <linux/soc/apple/pmgr-misc.h>
 #include <linux/soc/apple/rtkit.h>
+#include <linux/vmalloc.h>
 #include <linux/workqueue.h>
 #include <drm/drm_gem.h>
 #include <drm/drm_gem_shmem_helper.h>
@@ -68,9 +70,18 @@ void *aurora_shim_ioremap_res(struct platform_device *pdev, int idx,
 void aurora_shim_iounmap(void *base);
 void *aurora_shim_dma_alloc(struct device *dev, size_t size, u64 *dma_out);
 void aurora_shim_dma_free(struct device *dev, size_t size, void *cpu, u64 dma);
+void *aurora_shim_fw_alloc(struct device *dev, size_t size, u64 *pages_out,
+			   size_t max_pages, void **handle_out);
+void aurora_shim_fw_free(void *handle);
+void *aurora_shim_work_alloc(void (*fn)(void *), void *ctx);
+bool aurora_shim_work_queue(void *work_ctx);
+void aurora_shim_work_destroy(void *work_ctx);
 void aurora_shim_clean_range(const void *addr, size_t len);
+void aurora_shim_clean_range_nodsb(const void *addr, size_t len);
 void aurora_shim_flush_inval_range(const void *addr, size_t len);
+void aurora_shim_flush_inval_range_nodsb(const void *addr, size_t len);
 void aurora_shim_dsb_sy(void);
+bool aurora_shim_fence_is_signaled(struct dma_fence *fence);
 void aurora_shim_tlbi_vmalle1os(void);
 void aurora_shim_tlbi_aside1os(u32 asid);
 void aurora_shim_tlbi_vae1os(u32 asid, u64 va);
@@ -391,6 +402,27 @@ void *aurora_shim_dma_alloc(struct device *dev, size_t size, u64 *dma_out)
 	dma_addr_t dma = 0;
 	void *cpu;
 
+	/* Single-page allocations (all UAT page tables, zero/scratch pages) use
+	 * regular order-0 kernel pages so the driver never drains the 64 MiB CMA pool. */
+	if (size <= PAGE_SIZE) {
+		struct page *page = alloc_page(GFP_KERNEL | __GFP_ZERO);
+
+		if (!page)
+			return NULL;
+		cpu = page_address(page);
+		if (dev) {
+			dma = dma_map_page(dev, page, 0, PAGE_SIZE, DMA_BIDIRECTIONAL);
+			if (dma_mapping_error(dev, dma)) {
+				__free_page(page);
+				return NULL;
+			}
+			*dma_out = (u64)dma;
+		} else {
+			*dma_out = (u64)page_to_phys(page);
+		}
+		return cpu;
+	}
+
 	if (dev) {
 		cpu = dma_alloc_coherent(dev, size, &dma, GFP_KERNEL | __GFP_ZERO);
 		if (cpu)
@@ -407,13 +439,175 @@ void aurora_shim_dma_free(struct device *dev, size_t size, void *cpu, u64 dma)
 {
 	if (!cpu)
 		return;
+	if (size <= PAGE_SIZE) {
+		struct page *page = virt_to_page(cpu);
+
+		if (dev)
+			dma_unmap_page(dev, (dma_addr_t)dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
+		__free_page(page);
+		return;
+	}
 	if (dev)
 		dma_free_coherent(dev, size, cpu, (dma_addr_t)dma);
 	else
 		kfree(cpu);
 }
 
-void aurora_shim_clean_range(const void *addr, size_t len)
+struct aurora_fw_mem {
+	struct device *dev;
+	struct page **pages;
+	dma_addr_t *dmas;
+	void *cpu;
+	size_t nr_pages;
+	bool vmapped;
+};
+
+void *aurora_shim_fw_alloc(struct device *dev, size_t size, u64 *pages_out,
+			   size_t max_pages, void **handle_out)
+{
+	size_t nr_pages = PAGE_ALIGN(size) >> PAGE_SHIFT;
+	struct aurora_fw_mem *m;
+	size_t i, mapped = 0;
+
+	if (!nr_pages || nr_pages > max_pages || !pages_out || !handle_out)
+		return NULL;
+
+	m = kzalloc(sizeof(*m), GFP_KERNEL);
+	if (!m)
+		return NULL;
+	m->dev = dev;
+	m->nr_pages = nr_pages;
+	m->pages = kvcalloc(nr_pages, sizeof(*m->pages), GFP_KERNEL);
+	m->dmas = kvcalloc(nr_pages, sizeof(*m->dmas), GFP_KERNEL);
+	if (!m->pages || !m->dmas)
+		goto err_alloc;
+
+	for (i = 0; i < nr_pages; i++) {
+		m->pages[i] = alloc_page(GFP_KERNEL | __GFP_ZERO);
+		if (!m->pages[i])
+			goto err_pages;
+		if (dev) {
+			m->dmas[i] = dma_map_page(dev, m->pages[i], 0, PAGE_SIZE,
+						  DMA_BIDIRECTIONAL);
+			if (dma_mapping_error(dev, m->dmas[i])) {
+				__free_page(m->pages[i]);
+				m->pages[i] = NULL;
+				goto err_pages;
+			}
+			/* Evict zeroed linear-map lines before NC/WC vmap so no dirty lines alias. */
+			aurora_shim_flush_inval_range_nodsb(page_address(m->pages[i]), PAGE_SIZE);
+		} else {
+			m->dmas[i] = (dma_addr_t)page_to_phys(m->pages[i]);
+		}
+		pages_out[i] = (u64)m->dmas[i];
+		mapped = i + 1;
+	}
+	if (dev)
+		aurora_shim_dsb_sy();
+
+#ifdef CONFIG_ARM64
+	if (dev) {
+		m->cpu = vmap(m->pages, nr_pages, VM_MAP, pgprot_writecombine(PAGE_KERNEL));
+		m->vmapped = true;
+	} else
+#endif
+	if (nr_pages == 1) {
+		m->cpu = page_address(m->pages[0]);
+		m->vmapped = false;
+	} else {
+		m->cpu = vmap(m->pages, nr_pages, VM_MAP, PAGE_KERNEL);
+		m->vmapped = true;
+	}
+
+	if (!m->cpu)
+		goto err_pages;
+
+	*handle_out = m;
+	return m->cpu;
+
+err_pages:
+	for (i = 0; i < mapped; i++) {
+		if (dev)
+			dma_unmap_page(dev, m->dmas[i], PAGE_SIZE, DMA_BIDIRECTIONAL);
+		__free_page(m->pages[i]);
+	}
+err_alloc:
+	kvfree(m->dmas);
+	kvfree(m->pages);
+	kfree(m);
+	return NULL;
+}
+
+void aurora_shim_fw_free(void *handle)
+{
+	struct aurora_fw_mem *m = handle;
+	size_t i;
+
+	if (!m)
+		return;
+	if (m->vmapped && m->cpu)
+		vunmap(m->cpu);
+	for (i = 0; i < m->nr_pages; i++) {
+		if (!m->pages[i])
+			continue;
+		if (m->dev)
+			dma_unmap_page(m->dev, m->dmas[i], PAGE_SIZE, DMA_BIDIRECTIONAL);
+		__free_page(m->pages[i]);
+	}
+	kvfree(m->dmas);
+	kvfree(m->pages);
+	kfree(m);
+}
+
+struct aurora_work_ctx {
+	struct work_struct work;
+	void (*fn)(void *);
+	void *ctx;
+};
+
+static void aurora_work_trampoline(struct work_struct *w)
+{
+	struct aurora_work_ctx *item = container_of(w, struct aurora_work_ctx, work);
+
+	if (item->fn)
+		item->fn(item->ctx);
+}
+
+void *aurora_shim_work_alloc(void (*fn)(void *), void *ctx)
+{
+	struct aurora_work_ctx *item;
+
+	if (!fn)
+		return NULL;
+	item = kzalloc(sizeof(*item), GFP_KERNEL);
+	if (!item)
+		return NULL;
+	INIT_WORK(&item->work, aurora_work_trampoline);
+	item->fn = fn;
+	item->ctx = ctx;
+	return item;
+}
+
+bool aurora_shim_work_queue(void *work_ctx)
+{
+	struct aurora_work_ctx *item = work_ctx;
+
+	if (!item)
+		return false;
+	return schedule_work(&item->work);
+}
+
+void aurora_shim_work_destroy(void *work_ctx)
+{
+	struct aurora_work_ctx *item = work_ctx;
+
+	if (!item)
+		return;
+	cancel_work_sync(&item->work);
+	kfree(item);
+}
+
+void aurora_shim_clean_range_nodsb(const void *addr, size_t len)
 {
 #ifdef CONFIG_ARM64
 	uintptr_t p = (uintptr_t)addr & ~63UL;
@@ -421,7 +615,31 @@ void aurora_shim_clean_range(const void *addr, size_t len)
 
 	for (; p < end; p += 64)
 		asm volatile("dc cvac, %0" : : "r"(p) : "memory");
+#else
+	(void)addr;
+	(void)len;
+#endif
+}
+
+void aurora_shim_clean_range(const void *addr, size_t len)
+{
+#ifdef CONFIG_ARM64
+	aurora_shim_clean_range_nodsb(addr, len);
 	asm volatile("dsb sy" : : : "memory");
+#else
+	(void)addr;
+	(void)len;
+#endif
+}
+
+void aurora_shim_flush_inval_range_nodsb(const void *addr, size_t len)
+{
+#ifdef CONFIG_ARM64
+	uintptr_t p = (uintptr_t)addr & ~63UL;
+	uintptr_t end = (uintptr_t)addr + len;
+
+	for (; p < end; p += 64)
+		asm volatile("dc civac, %0" : : "r"(p) : "memory");
 #else
 	(void)addr;
 	(void)len;
@@ -431,11 +649,7 @@ void aurora_shim_clean_range(const void *addr, size_t len)
 void aurora_shim_flush_inval_range(const void *addr, size_t len)
 {
 #ifdef CONFIG_ARM64
-	uintptr_t p = (uintptr_t)addr & ~63UL;
-	uintptr_t end = (uintptr_t)addr + len;
-
-	for (; p < end; p += 64)
-		asm volatile("dc civac, %0" : : "r"(p) : "memory");
+	aurora_shim_flush_inval_range_nodsb(addr, len);
 	asm volatile("dsb sy" : : : "memory");
 #else
 	(void)addr;
@@ -450,6 +664,11 @@ void aurora_shim_dsb_sy(void)
 #else
 	smp_mb();
 #endif
+}
+
+bool aurora_shim_fence_is_signaled(struct dma_fence *fence)
+{
+	return fence && dma_fence_is_signaled(fence);
 }
 
 void aurora_shim_tlbi_vmalle1os(void)

@@ -28,8 +28,8 @@ kernel::module_platform_driver! {
     license: "GPL v2",
     params: {
         soft_faults: u8 {
-            default: 0,
-            description: "Enable soft fault mode (0=disabled, 1=enabled)",
+            default: 2,
+            description: "Soft fault mode (0=disabled, 1=enabled, 2=auto: enabled on G16+)",
         },
         mem_limit_pct: u32 {
             default: 75,
@@ -224,16 +224,19 @@ mod tests {
     #[test]
     fn test_vm_mapping_trim_and_split() {
         let mut maps: KVec<vm::VmMapping> = KVec::new();
+        let mut dropped: KVec<vm::VmMapping> = KVec::new();
         maps.push(vm::VmMapping { va: 0x10000, size: 0x40000, _bo: None }, GFP_KERNEL).unwrap();
         maps.push(vm::VmMapping { va: 0x60000, size: 0x20000, _bo: None }, GFP_KERNEL).unwrap();
         /* Non-overlapping probe returns false */
-        assert!(!vm::Vm::clear_overlapping_mappings(&mut maps, 0x90000, 0x10000));
+        assert!(!vm::Vm::clear_overlapping_mappings(&mut maps, &mut dropped, 0x90000, 0x10000).unwrap());
+        assert!(dropped.is_empty());
         /* Punch a middle hole [0x20000..0x30000) -> splits first mapping into two */
-        assert!(vm::Vm::clear_overlapping_mappings(&mut maps, 0x20000, 0x10000));
+        assert!(vm::Vm::clear_overlapping_mappings(&mut maps, &mut dropped, 0x20000, 0x10000).unwrap());
         assert_eq!(maps.len(), 3);
         /* Trim right side of second mapping and fully cover right tail of first */
-        assert!(vm::Vm::clear_overlapping_mappings(&mut maps, 0x30000, 0x40000));
+        assert!(vm::Vm::clear_overlapping_mappings(&mut maps, &mut dropped, 0x30000, 0x40000).unwrap());
         assert_eq!(maps.len(), 2);
+        assert_eq!(dropped.len(), 1);
         assert!(maps.iter().any(|m| m.va == 0x10000 && m.size == 0x10000));
         assert!(maps.iter().any(|m| m.va == 0x70000 && m.size == 0x10000));
     }
@@ -661,8 +664,11 @@ mod tests {
         assert_ne!(pte_none & (1u64 << 54), 0);
 
         /* Single-page sparse zero mapping replicates one PA across 4 virtual pages */
-        pt.map_user_range(0x1_0000_0000, 0x6000_0000, 4 * 16384, ro, true).unwrap();
-        for i in 0..4u64 {
+        assert!(!pt.map_user_range(0x1_0000_0000, 0x6000_0000, 4 * 16384, ro, true).unwrap());
+        /* Replacing a live sparse PTE with a real mapping MUST report had_existing=true for TLBI */
+        assert!(pt.map_user_range(0x1_0000_0000, 0x7000_0000, 16384, ro, true).unwrap());
+        assert_eq!(pt.lookup(0x1_0000_0000) & uat::PTE_ADDR_MASK, 0x7000_0000);
+        for i in 1..4u64 {
             let pte = pt.lookup(0x1_0000_0000 + i * 16384);
             assert_eq!(pte & uat::PTE_ADDR_MASK, 0x6000_0000);
         }

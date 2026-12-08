@@ -312,11 +312,12 @@ impl PgTable {
         Ok(())
     }
 
-    pub(crate) fn map_user_pages(&mut self, va: u64, pages: &[u64], prot: u32) -> Result {
+    pub(crate) fn map_user_pages(&mut self, va: u64, pages: &[u64], prot: u32) -> Result<bool> {
         let mask = (PAGE_SIZE as u64) - 1;
         if pages.is_empty() || (va & mask) != 0 {
             return Err(EINVAL);
         }
+        let mut had_existing = false;
         let mut idx = 0usize;
         while idx < pages.len() {
             let cur = va + (idx as u64) * (PAGE_SIZE as u64);
@@ -346,15 +347,17 @@ impl PgTable {
                 unsafe { core::ptr::write_volatile(tbl.add(l3 + j), pte) };
                 if (old & PTE_VALID) == 0 {
                     self.mapped_pages += 1;
+                } else {
+                    had_existing = true;
                 }
             }
             if self.clean_tables {
                 // SAFETY: `[l3 .. l3 + run)` lies within the L3 page.
-                shim::clean_range(unsafe { tbl.add(l3).cast::<u8>() }, run * 8);
+                shim::clean_range_nodsb(unsafe { tbl.add(l3).cast::<u8>() }, run * 8);
             }
             idx += run;
         }
-        Ok(())
+        Ok(had_existing)
     }
 
     pub(crate) fn map_user_range(
@@ -364,11 +367,12 @@ impl PgTable {
         size: u64,
         prot: u32,
         single_page: bool,
-    ) -> Result {
+    ) -> Result<bool> {
         let mask = (PAGE_SIZE as u64) - 1;
         if size == 0 || (va & mask) != 0 || (size & mask) != 0 || (phys & mask) != 0 {
             return Err(EINVAL);
         }
+        let mut had_existing = false;
         let total_pages = (size / (PAGE_SIZE as u64)) as usize;
         let mut idx = 0usize;
         while idx < total_pages {
@@ -399,15 +403,17 @@ impl PgTable {
                 unsafe { core::ptr::write_volatile(tbl.add(l3 + j), pte) };
                 if (old & PTE_VALID) == 0 {
                     self.mapped_pages += 1;
+                } else {
+                    had_existing = true;
                 }
             }
             if self.clean_tables {
                 // SAFETY: `[l3 .. l3 + run)` lies within the L3 page.
-                shim::clean_range(unsafe { tbl.add(l3).cast::<u8>() }, run * 8);
+                shim::clean_range_nodsb(unsafe { tbl.add(l3).cast::<u8>() }, run * 8);
             }
             idx += run;
         }
-        Ok(())
+        Ok(had_existing)
     }
 
     pub(crate) fn map_fw_range(&mut self, va: u64, phys: u64, size: u64, attrs: u64) -> Result {
@@ -424,6 +430,24 @@ impl PgTable {
                 return Err(e);
             }
             off += PAGE_SIZE as u64;
+        }
+        shim::dsb_sy();
+        Ok(())
+    }
+
+    pub(crate) fn map_fw_pages(&mut self, va: u64, pages: &[u64], attrs: u64) -> Result {
+        let mask = (PAGE_SIZE as u64) - 1;
+        if pages.is_empty() || (va & mask) != 0 {
+            return Err(EINVAL);
+        }
+        for (i, &pa) in pages.iter().enumerate() {
+            let off = (i as u64) * (PAGE_SIZE as u64);
+            if let Err(e) = self.map_page_raw(va + off, encode_fw_pte(pa, attrs)) {
+                if off != 0 {
+                    self.unmap_range(va, off);
+                }
+                return Err(e);
+            }
         }
         shim::dsb_sy();
         Ok(())
@@ -459,7 +483,7 @@ impl PgTable {
                     }
                     if touched && self.clean_tables {
                         // SAFETY: `[l3 .. l3 + run)` lies within the L3 page.
-                        shim::clean_range(unsafe { tbl.add(l3).cast::<u8>() }, run * 8);
+                        shim::clean_range_nodsb(unsafe { tbl.add(l3).cast::<u8>() }, run * 8);
                     }
                 }
             }
@@ -739,12 +763,20 @@ impl Uat {
         self.kernel_pt.lock().map_fw_range(va_rel, phys, size, attrs)
     }
 
+    pub(crate) fn map_kernel_fw_pages(&self, va_rel: u64, pages: &[u64], attrs: u64) -> Result {
+        self.kernel_pt.lock().map_fw_pages(va_rel, pages, attrs)
+    }
+
     pub(crate) fn unmap_kernel_fw_range(&self, va_rel: u64, size: u64) {
         let _ = self.kernel_pt.lock().unmap_range(va_rel, size);
     }
 
     pub(crate) fn map_lower_fw_range(&self, va: u64, phys: u64, size: u64, attrs: u64) -> Result {
         self.kernel_lower_pt.lock().map_fw_range(va, phys, size, attrs)
+    }
+
+    pub(crate) fn map_lower_fw_pages(&self, va: u64, pages: &[u64], attrs: u64) -> Result {
+        self.kernel_lower_pt.lock().map_fw_pages(va, pages, attrs)
     }
 
     fn ppl_magic(&self) -> u64 {

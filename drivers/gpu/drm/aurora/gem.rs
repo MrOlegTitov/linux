@@ -76,6 +76,13 @@ impl gem::DriverObject for AuroraGemData {
             dev_mem_counter: core::ptr::null(),
         })
     }
+
+    fn close(
+        obj: &<Self::Driver as kernel::drm::Driver>::Object,
+        file: &gem::DriverFile<Self>,
+    ) {
+        file.inner().unbind_bo_all_vms(obj.as_raw(), obj.owner_vm_id);
+    }
 }
 
 #[pinned_drop]

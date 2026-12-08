@@ -100,6 +100,7 @@ struct ClassicRenderPassSlot {
 }
 
 struct ClassicRenderPool {
+    fw: Arc<Firmware>,
     _pb_heap_bo: ARef<AuroraBo>,
     _uma_pool_bo: ARef<AuroraBo>,
     _uma_state_bo: ARef<AuroraBo>,
@@ -135,6 +136,7 @@ pub(crate) struct ClassicComputePoolRefs {
 }
 
 struct ClassicComputePool {
+    fw: Arc<Firmware>,
     _pool_bo: ARef<AuroraBo>,
     _pool_state_bo: ARef<AuroraBo>,
     _page_list_bo: ARef<AuroraBo>,
@@ -346,7 +348,12 @@ impl Vm {
         }
     }
 
-    pub(crate) fn clear_overlapping_mappings(mappings: &mut KVec<VmMapping>, va: u64, size: u64) -> bool {
+    pub(crate) fn clear_overlapping_mappings(
+        mappings: &mut KVec<VmMapping>,
+        dropped: &mut KVec<VmMapping>,
+        va: u64,
+        size: u64,
+    ) -> Result<bool> {
         let end = va.saturating_add(size);
         let mut splits: [Option<VmMapping>; 4] = [const { None }; 4];
         let mut n_splits = 0usize;
@@ -361,7 +368,8 @@ impl Vm {
             }
             had_overlap = true;
             if m_va >= va && m_end <= end {
-                let _ = mappings.swap_remove(i);
+                let removed = mappings.swap_remove(i);
+                let _ = dropped.push(removed, GFP_KERNEL);
             } else if m_va < va && m_end > end {
                 /* Hole punched in middle: keep left in place, append right tail */
                 let right_bo = mappings[i]._bo.clone();
@@ -386,10 +394,42 @@ impl Vm {
         }
         for s in splits[..n_splits].iter_mut() {
             if let Some(m) = s.take() {
-                let _ = mappings.push(m, GFP_KERNEL);
+                mappings.push(m, GFP_KERNEL)?;
             }
         }
-        had_overlap
+        Ok(had_overlap)
+    }
+
+    /// Unbind all mappings referencing `bo_raw` (called from `DriverObject::close`),
+    /// issuing one coalesced TLBI and dropping BO references outside `self.inner.lock()`.
+    pub(crate) fn unbind_bo(&self, bo_raw: *const bindings::drm_gem_object) {
+        let mut dropped: KVec<VmMapping> = KVec::new();
+        let mut min_va = u64::MAX;
+        let mut max_end = 0u64;
+        {
+            let mut g = self.inner.lock();
+            let mut i = 0usize;
+            while i < g.mappings.len() {
+                let matches = g.mappings[i]
+                    ._bo
+                    .as_ref()
+                    .is_some_and(|b| b.as_raw() as *const _ == bo_raw);
+                if matches {
+                    let m = g.mappings.swap_remove(i);
+                    let end = m.va.saturating_add(m.size);
+                    g.pt.unmap_range(m.va, m.size);
+                    min_va = min_va.min(m.va);
+                    max_end = max_end.max(end);
+                    let _ = dropped.push(m, GFP_KERNEL);
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        if max_end > min_va {
+            self.uat.tlbi_range(self.asid, min_va, max_end - min_va);
+        }
+        drop(dropped);
     }
 
     pub(crate) fn bind_bo(
@@ -406,15 +446,16 @@ impl Vm {
         Self::validate_bo_prot(bo, prot)?;
         let eff_prot = Self::effective_bo_prot(bo, prot);
         let pages = gem::bo_dma_pages(bo, bound_dev, bo_offset, size, single_page)?;
-        let had_overlap = {
+        let mut dropped: KVec<VmMapping> = KVec::new();
+        let needs_tlbi = {
             let mut g = self.inner.lock();
-            g.mappings.reserve(2, GFP_KERNEL)?;
-            if single_page {
-                g.pt.map_user_range(va, pages[0], size, eff_prot, true)?;
+            g.mappings.reserve(4, GFP_KERNEL)?;
+            let had_existing = if single_page {
+                g.pt.map_user_range(va, pages[0], size, eff_prot, true)?
             } else {
-                g.pt.map_user_pages(va, &pages, eff_prot)?;
-            }
-            let ov = Self::clear_overlapping_mappings(&mut g.mappings, va, size);
+                g.pt.map_user_pages(va, &pages, eff_prot)?
+            };
+            let ov = Self::clear_overlapping_mappings(&mut g.mappings, &mut dropped, va, size)?;
             g.mappings.push(
                 VmMapping {
                     va,
@@ -423,13 +464,14 @@ impl Vm {
                 },
                 GFP_KERNEL,
             )?;
-            ov
+            had_existing || ov
         };
-        if had_overlap {
+        if needs_tlbi {
             self.uat.tlbi_range(self.asid, va, size);
         } else {
             shim::dsb_sy();
         }
+        drop(dropped);
         Ok(())
     }
 
@@ -468,9 +510,10 @@ impl Vm {
         let mut min_va = u64::MAX;
         let mut max_end = 0u64;
         let mut needs_tlbi = false;
+        let mut dropped: KVec<VmMapping> = KVec::new();
         let commit_res: Result = (|| {
             let mut g = self.inner.lock();
-            g.mappings.reserve(resolved.len().saturating_mul(2), GFP_KERNEL)?;
+            g.mappings.reserve(resolved.len().saturating_mul(2) + 4, GFP_KERNEL)?;
             for (op, bo_opt, pages) in resolved.iter() {
                 let end = op.va + op.size;
 
@@ -479,8 +522,10 @@ impl Vm {
                         let eff_prot = bo_opt
                             .as_ref()
                             .map_or(op.prot, |b| Self::effective_bo_prot(b, op.prot));
-                        g.pt.map_user_pages(op.va, pages, eff_prot)?;
-                        if Self::clear_overlapping_mappings(&mut g.mappings, op.va, op.size) {
+                        if g.pt.map_user_pages(op.va, pages, eff_prot)? {
+                            needs_tlbi = true;
+                        }
+                        if Self::clear_overlapping_mappings(&mut g.mappings, &mut dropped, op.va, op.size)? {
                             needs_tlbi = true;
                         }
                         g.mappings.push(
@@ -496,8 +541,10 @@ impl Vm {
                         let eff_prot = bo_opt
                             .as_ref()
                             .map_or(op.prot, |b| Self::effective_bo_prot(b, op.prot));
-                        g.pt.map_user_range(op.va, pages[0], op.size, eff_prot, true)?;
-                        if Self::clear_overlapping_mappings(&mut g.mappings, op.va, op.size) {
+                        if g.pt.map_user_range(op.va, pages[0], op.size, eff_prot, true)? {
+                            needs_tlbi = true;
+                        }
+                        if Self::clear_overlapping_mappings(&mut g.mappings, &mut dropped, op.va, op.size)? {
                             needs_tlbi = true;
                         }
                         g.mappings.push(
@@ -512,8 +559,10 @@ impl Vm {
                     uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_ZERO => {
                         let ro = (op.prot & !uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE)
                             | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ;
-                        g.pt.map_user_range(op.va, self.uat.zero_page_dma, op.size, ro, true)?;
-                        if Self::clear_overlapping_mappings(&mut g.mappings, op.va, op.size) {
+                        if g.pt.map_user_range(op.va, self.uat.zero_page_dma, op.size, ro, true)? {
+                            needs_tlbi = true;
+                        }
+                        if Self::clear_overlapping_mappings(&mut g.mappings, &mut dropped, op.va, op.size)? {
                             needs_tlbi = true;
                         }
                     }
@@ -521,14 +570,16 @@ impl Vm {
                         let rw = op.prot
                             | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ
                             | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE;
-                        g.pt.map_user_range(op.va, self.uat.scratch_page_dma, op.size, rw, true)?;
-                        if Self::clear_overlapping_mappings(&mut g.mappings, op.va, op.size) {
+                        if g.pt.map_user_range(op.va, self.uat.scratch_page_dma, op.size, rw, true)? {
+                            needs_tlbi = true;
+                        }
+                        if Self::clear_overlapping_mappings(&mut g.mappings, &mut dropped, op.va, op.size)? {
                             needs_tlbi = true;
                         }
                     }
                     uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_UNMAP => {
                         g.pt.unmap_range(op.va, op.size);
-                        let _ = Self::clear_overlapping_mappings(&mut g.mappings, op.va, op.size);
+                        let _ = Self::clear_overlapping_mappings(&mut g.mappings, &mut dropped, op.va, op.size)?;
                         needs_tlbi = true;
                     }
                     _ => {}
@@ -548,6 +599,7 @@ impl Vm {
                 shim::dsb_sy();
             }
         }
+        drop(dropped);
         commit_res
     }
 
@@ -585,7 +637,7 @@ impl Vm {
     pub(crate) fn acquire_classic_compute_pool(
         &self,
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
-        fw: &Firmware,
+        fw: &Arc<Firmware>,
     ) -> Result<ClassicComputePoolRefs> {
         /* Lockless hot path: `ClassicComputePool` is pinned in `KBox` for VM lifetime */
         let cached = self.classic_compute_ptr.load(Ordering::Acquire);
@@ -677,6 +729,7 @@ impl Vm {
 
         let new_pool = KBox::new(
             ClassicComputePool {
+                fw: fw.clone(),
                 _pool_bo: pool_bo,
                 _pool_state_bo: pool_state_bo,
                 _page_list_bo: page_list_bo,
@@ -709,16 +762,9 @@ impl Vm {
                     (preempt_gva, preempt_pages.as_slice()),
                     (context_store_gva, ctx_pages.as_slice()),
                 ] {
-                    for (i, &pa) in pages.iter().enumerate() {
-                        g.pt.map_fw_range(
-                            base_va + (i as u64) * (PAGE_SIZE as u64),
-                            pa,
-                            PAGE_SIZE as u64,
-                            PTE_GPU_SHARED_RW,
-                        )?;
-                    }
+                    g.pt.map_fw_pages(base_va, pages, PTE_GPU_SHARED_RW)?;
                 }
-                g.pt.map_fw_range(aux_gva, new_pool.aux_fw.dma, COMPUTE_AUX_BYTES as u64, PTE_GPU_SHARED_RW)?;
+                g.pt.map_fw_pages(aux_gva, &new_pool.aux_fw.pages, PTE_GPU_SHARED_RW)?;
                 g.pt.clean_all();
                 let ptr = (&*new_pool) as *const ClassicComputePool as usize as u64;
                 g.classic_compute = Some(new_pool);
@@ -824,7 +870,7 @@ impl Vm {
     pub(crate) fn ensure_classic_render_pool_ready(
         &self,
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
-        fw: &Firmware,
+        fw: &Arc<Firmware>,
     ) -> Result {
         if self.classic_render_ptr.load(Ordering::Acquire) != 0 {
             return Ok(());
@@ -871,7 +917,7 @@ impl Vm {
     fn init_classic_render_pool(
         &self,
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
-        fw: &Firmware,
+        fw: &Arc<Firmware>,
     ) -> Result {
         if self.classic_render_ptr.load(Ordering::Acquire) != 0 {
             return Ok(());
@@ -993,7 +1039,6 @@ impl Vm {
         /* Allocate 4 per-pass render slots and resolve all DMA page lists before VM lock */
         let mut slots: KVec<ClassicRenderPassSlot> = KVec::with_capacity(CLASSIC_RENDER_SLOTS, GFP_KERNEL)?;
         let mut slot_page_maps: KVec<(u64, KVec<u64>)> = KVec::new();
-        let mut slot_contig_maps: KVec<(u64, u64, u64)> = KVec::new();
 
         for s in 0..CLASSIC_RENDER_SLOTS {
             let base = R_PASS_BASE_GVA + (s as u64) * R_PASS_STRIDE_GVA;
@@ -1029,7 +1074,6 @@ impl Vm {
             slot_page_maps.push((scene_list_gva, gem::bo_dma_pages(&scene_list_bo, bound_dev, 0, 0x4000, false)?), GFP_KERNEL)?;
             slot_page_maps.push((tpc_gva, tpc_pages), GFP_KERNEL)?;
             slot_page_maps.push((tilemap_gva, gem::bo_dma_pages(&tilemap_bo, bound_dev, 0, CLASSIC_TILEMAP_BYTES as u64, false)?), GFP_KERNEL)?;
-            slot_contig_maps.push((scene_user_gva, scene_user_fw.dma, 0x10000), GFP_KERNEL)?;
 
             slots.push(
                 ClassicRenderPassSlot {
@@ -1060,6 +1104,7 @@ impl Vm {
 
         let new_rp = KBox::new(
             ClassicRenderPool {
+                fw: fw.clone(),
                 _pb_heap_bo: pb_heap_bo,
                 _uma_pool_bo: uma_pool_bo,
                 _uma_state_bo: uma_state_bo,
@@ -1091,29 +1136,15 @@ impl Vm {
                     (R_STATE_GVA, uma_state_pages.as_slice()),
                     (R_LIST_GVA, uma_list_pages.as_slice()),
                 ] {
-                    for (i, &pa) in pages.iter().enumerate() {
-                        g.pt.map_fw_range(
-                            base_va + (i as u64) * (PAGE_SIZE as u64),
-                            pa,
-                            PAGE_SIZE as u64,
-                            PTE_GPU_SHARED_RW,
-                        )?;
-                    }
+                    g.pt.map_fw_pages(base_va, pages, PTE_GPU_SHARED_RW)?;
                 }
-                g.pt.map_fw_range(R_AUX_GVA, new_rp.uma_aux_fw.dma, PAGE_SIZE as u64, PTE_GPU_SHARED_RW)?;
-                g.pt.map_fw_range(R_PB_PAGES_GVA, new_rp.pb_pages_fw.dma, 0x8000, PTE_GPU_SHARED_RW)?;
+                g.pt.map_fw_pages(R_AUX_GVA, &new_rp.uma_aux_fw.pages, PTE_GPU_SHARED_RW)?;
+                g.pt.map_fw_pages(R_PB_PAGES_GVA, &new_rp.pb_pages_fw.pages, PTE_GPU_SHARED_RW)?;
                 for (base_va, pages) in slot_page_maps.iter() {
-                    for (i, &pa) in pages.iter().enumerate() {
-                        g.pt.map_fw_range(
-                            base_va + (i as u64) * (PAGE_SIZE as u64),
-                            pa,
-                            PAGE_SIZE as u64,
-                            PTE_GPU_SHARED_RW,
-                        )?;
-                    }
+                    g.pt.map_fw_pages(*base_va, pages.as_slice(), PTE_GPU_SHARED_RW)?;
                 }
-                for &(va, dma, sz) in slot_contig_maps.iter() {
-                    g.pt.map_fw_range(va, dma, sz, PTE_GPU_SHARED_RW)?;
+                for sl in new_rp.slots.iter() {
+                    g.pt.map_fw_pages(sl.scene_user_gva, &sl.scene_user_fw.pages, PTE_GPU_SHARED_RW)?;
                 }
                 g.pt.clean_all();
                 let ptr = (&*new_rp) as *const ClassicRenderPool as usize as u64;
@@ -1200,6 +1231,36 @@ impl PinnedDrop for Vm {
             st.stamp_slot.detach_pages();
             st.pipe.stamp_base = st.stamp_slot.current_stamp();
             st.fw.return_classic_render_pipe(st.pipe);
+        }
+        /* Retain Classic 27.2 UMA/PB firmware descriptors per slot so firmware never
+         * dereferences an unmapped `uma_mgr`/`pb_mgr` pointer after VM teardown. */
+        let (retired_render, retired_compute) = {
+            let mut g = self.inner.lock();
+            (g.classic_render.take(), g.classic_compute.take())
+        };
+        if let Some(rp) = retired_render {
+            let rp = KBox::into_inner(rp);
+            let slot = 33 + rp.parameter_id;
+            let mut objs = KVec::new();
+            let _ = objs.push(rp.uma_aux_fw, GFP_KERNEL);
+            let _ = objs.push(rp.uma_desc_fw, GFP_KERNEL);
+            let _ = objs.push(rp.uma_submitted_fw, GFP_KERNEL);
+            let _ = objs.push(rp.pb_pages_fw, GFP_KERNEL);
+            let _ = objs.push(rp._pb_blocks_fw, GFP_KERNEL);
+            let _ = objs.push(rp._pb_ring_fw, GFP_KERNEL);
+            let _ = objs.push(rp._pb_counter_fw, GFP_KERNEL);
+            let _ = objs.push(rp.pb_mgr_fw, GFP_KERNEL);
+            rp.fw.retire_classic_slot(slot, objs);
+        }
+        if let Some(cp) = retired_compute {
+            let cp = KBox::into_inner(cp);
+            let slot = cp.uma_slot;
+            let mut objs = KVec::new();
+            let _ = objs.push(cp.aux_fw, GFP_KERNEL);
+            let _ = objs.push(cp.descriptor_fw, GFP_KERNEL);
+            let _ = objs.push(cp.counter_fw, GFP_KERNEL);
+            let _ = objs.push(cp.its_fw, GFP_KERNEL);
+            cp.fw.retire_classic_slot(slot, objs);
         }
         crate::shim::vma_revoke(self.status_bo.as_raw(), self.owner_file);
         self.uat.free_asid(self.asid);

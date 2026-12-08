@@ -116,12 +116,13 @@ struct SksmRenderGraphPool {
 }
 
 /* =========================================================================
- * Owned Firmware Coherent DMA Object (RAII Drop)
+ * Owned Firmware Non-CMA DMA Object (RAII Drop)
  * ========================================================================= */
 
 pub(crate) struct FwObj {
-    dev: *mut bindings::device,
+    handle: *mut shim::FwMemHandle,
     pub(crate) cpu: *mut u8,
+    pub(crate) pages: KVec<u64>,
     pub(crate) dma: u64,
     pub(crate) gpu_va: u64,
     pub(crate) size: usize,
@@ -137,10 +138,20 @@ impl FwObj {
     pub(crate) fn as_fw_buf(&self) -> FwBuf {
         FwBuf {
             cpu: self.cpu,
+            pages_ptr: self.pages.as_ptr(),
+            nr_pages: self.pages.len(),
             dma: self.dma,
             gpu_va: self.gpu_va,
             size: self.size,
         }
+    }
+
+    #[inline]
+    pub(crate) fn pages_slice(&self, byte_off: usize, byte_len: usize) -> &[u64] {
+        let start = byte_off >> crate::chip::PAGE_SHIFT;
+        let count = (byte_len + PAGE_SIZE - 1) >> crate::chip::PAGE_SHIFT;
+        let end = start.saturating_add(count).min(self.pages.len());
+        if start >= end { &[] } else { &self.pages[start..end] }
     }
 
     pub(crate) fn clean_all(&self) {
@@ -155,6 +166,13 @@ impl FwObj {
             unsafe { shim::clean_range(self.cpu.add(off), len) };
         }
     }
+
+    pub(crate) fn clean_range_nodsb(&self, off: usize, len: usize) {
+        if !self.cpu.is_null() && off.saturating_add(len) <= self.size {
+            // SAFETY: bounds checked above.
+            unsafe { shim::clean_range_nodsb(self.cpu.add(off), len) };
+        }
+    }
 }
 
 impl Drop for FwObj {
@@ -162,8 +180,9 @@ impl Drop for FwObj {
         if let Some(pool) = self.pool.take() {
             pool.recycle(self.gpu_va, self.size);
         }
-        if !self.cpu.is_null() {
-            shim::dma_free(self.dev, self.size, self.cpu, self.dma);
+        if !self.handle.is_null() {
+            shim::fw_free(self.handle);
+            self.handle = core::ptr::null_mut();
             self.cpu = core::ptr::null_mut();
         }
     }
@@ -212,7 +231,10 @@ impl FwPool {
         }
         let rel_va = gpu_va.wrapping_sub(self.spec.ttb1_base);
         self.uat.unmap_kernel_fw_range(rel_va, size as u64);
-        shim::dsb_sy();
+        /* TTB1 firmware PTEs are global (nG=0): mirror and globally invalidate TLBs
+         * BEFORE freeing backing DMA pages or reusing the TTB1 VA in `free_list`. */
+        self.uat.sync_and_mirror();
+        shim::tlbi_vmalle1os();
         let mut g = self.inner.lock();
         if g.free_list.len() < 256 {
             let _ = g.free_list.push((gpu_va, size), GFP_KERNEL);
@@ -229,7 +251,8 @@ impl FwPool {
         if size == 0 {
             return Err(EINVAL);
         }
-        let (cpu, dma) = shim::dma_alloc(self.dev, size).ok_or(ENOMEM)?;
+        let (cpu, pages, handle) = shim::fw_alloc(self.dev, size).ok_or(ENOMEM)?;
+        let dma = pages.first().copied().unwrap_or(0);
         let gpu_va = {
             let mut g = self.inner.lock();
             if let Some(pos) = g.free_list.iter().position(|&(_, sz)| sz == size) {
@@ -242,22 +265,23 @@ impl FwPool {
         };
 
         let rel_va = gpu_va.wrapping_sub(self.spec.ttb1_base);
-        if let Err(e) = self.uat.map_kernel_fw_range(rel_va, dma, size as u64, pte_attrs) {
+        if let Err(e) = self.uat.map_kernel_fw_pages(rel_va, &pages, pte_attrs) {
             {
                 let mut g = self.inner.lock();
                 if g.free_list.len() < 256 {
                     let _ = g.free_list.push((gpu_va, size), GFP_KERNEL);
                 }
             }
-            shim::dma_free(self.dev, size, cpu, dma);
+            shim::fw_free(handle);
             return Err(e);
         }
         if sync {
             self.uat.sync_and_mirror();
         }
         Ok(FwObj {
-            dev: self.dev,
+            handle,
             cpu,
+            pages,
             dma,
             gpu_va,
             size,
@@ -303,6 +327,15 @@ impl FwPool {
 struct RtkitCookie {
     fw: *const Firmware,
     is_secondary: bool,
+}
+
+unsafe extern "C" fn classic_recovery_work_cb(ctx: *mut c_void) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: `ctx` is `&Firmware` and `shutdown()` cancels this work before `Firmware` drops.
+    let fw = unsafe { &*(ctx.cast::<Firmware>()) };
+    fw.run_classic_recovery();
 }
 
 unsafe extern "C" fn rtkit_crashed_cb(
@@ -561,11 +594,15 @@ pub(crate) struct Firmware {
     fault_count: AtomicU64,
     reset_gen: AtomicU64,
     completions_total: AtomicU64,
+    classic_recovery_work: AtomicU64,
+    classic_recovery_active: AtomicBool,
 
     #[pin]
     init_store: Mutex<Option<OwnedInitData>>,
     #[pin]
     classic_boot_graph: Mutex<Option<FwObj>>,
+    #[pin]
+    classic_retired_uma: Mutex<[Option<KVec<FwObj>>; 64]>,
     #[pin]
     classic_comp_pipes: Mutex<[Option<KBox<ClassicCompPipe>>; 32]>,
     #[pin]
@@ -677,8 +714,11 @@ impl Firmware {
                 fault_count: AtomicU64::new(0),
                 reset_gen: AtomicU64::new(0),
                 completions_total: AtomicU64::new(0),
+                classic_recovery_work: AtomicU64::new(0),
+                classic_recovery_active: AtomicBool::new(false),
                 init_store <- new_mutex!(None),
                 classic_boot_graph <- new_mutex!(None),
+                classic_retired_uma <- new_mutex!([const { None }; 64]),
                 classic_comp_pipes <- new_mutex!([const { None }; 32]),
                 classic_render_pipes <- new_mutex!(ClassicRenderPipePool {
                     in_use: 0,
@@ -719,6 +759,12 @@ impl Firmware {
         )?;
 
         if spec.is_classic() {
+            let w = shim::work_alloc(
+                classic_recovery_work_cb,
+                Arc::as_ptr(&fw) as *const Firmware as *mut c_void,
+            );
+            fw.classic_recovery_work
+                .store(w as usize as u64, Ordering::Release);
             fw.boot_classic(topo, opp, asc)?;
         } else {
             fw.boot_sksm(topo, opp, asc)?;
@@ -762,13 +808,13 @@ impl Firmware {
             priv_cluster: priv_cluster.as_fw_buf(),
             hwdata_b: hwdata_b.as_fw_buf(),
             policy: policy.as_fw_buf(),
-            qos: FwBuf { cpu: core::ptr::null_mut(), dma: 0, gpu_va: 0, size: 0 },
-            zero_page: FwBuf { cpu: core::ptr::null_mut(), dma: 0, gpu_va: 0, size: 0 },
+            qos: FwBuf::empty(),
+            zero_page: FwBuf::empty(),
             stamp_page: stamp_page.as_fw_buf(),
-            pb_desc: FwBuf { cpu: core::ptr::null_mut(), dma: 0, gpu_va: 0, size: 0 },
-            page_pool_desc: FwBuf { cpu: core::ptr::null_mut(), dma: 0, gpu_va: 0, size: 0 },
-            comp_ring0: FwBuf { cpu: core::ptr::null_mut(), dma: 0, gpu_va: 0, size: 0 },
-            comp_ring1: FwBuf { cpu: core::ptr::null_mut(), dma: 0, gpu_va: 0, size: 0 },
+            pb_desc: FwBuf::empty(),
+            page_pool_desc: FwBuf::empty(),
+            comp_ring0: FwBuf::empty(),
+            comp_ring1: FwBuf::empty(),
             lower_uma: lower_uma.as_fw_buf(),
             lower_param: lower_param.as_fw_buf(),
             pri_ctrl_state: core::ptr::null_mut(),
@@ -876,7 +922,7 @@ impl Firmware {
             log_buf: log_buf.as_fw_buf(),
             bundle: bundle.as_fw_buf(),
             priv_cluster: priv_cluster.as_fw_buf(),
-            hwdata_b: FwBuf { cpu: core::ptr::null_mut(), dma: 0, gpu_va: 0, size: 0 },
+            hwdata_b: FwBuf::empty(),
             policy: policy.as_fw_buf(),
             qos: qos.as_fw_buf(),
             zero_page: zero_page.as_fw_buf(),
@@ -886,10 +932,10 @@ impl Firmware {
             comp_ring0: comp_ring0.as_fw_buf(),
             comp_ring1: comp_ring1.as_fw_buf(),
             lower_uma: kick_shared.as_ref().map_or(
-                FwBuf { cpu: core::ptr::null_mut(), dma: 0, gpu_va: 0, size: 0 },
+                FwBuf::empty(),
                 |k| k.as_fw_buf(),
             ),
-            lower_param: FwBuf { cpu: core::ptr::null_mut(), dma: 0, gpu_va: 0, size: 0 },
+            lower_param: FwBuf::empty(),
             pri_ctrl_state: core::ptr::null_mut(),
             sec_ctrl_state: core::ptr::null_mut(),
             pri_devctl_ring: core::ptr::null_mut(),
@@ -1697,6 +1743,11 @@ impl Firmware {
                                 }
                             }
                         }
+                        if self.spec.is_classic() {
+                            let w = self.classic_recovery_work.load(Ordering::Acquire)
+                                as usize as *mut shim::WorkCtx;
+                            let _ = shim::work_queue(w);
+                        }
                     }
                 }
                 cons = cons.wrapping_add(1) & 0xff;
@@ -1709,18 +1760,20 @@ impl Firmware {
             }
         }
 
-        /* Keep Classic stats ring drained so firmware telemetry never backs up */
-        let stats_st = self.stats_state_ptr.load(Ordering::Acquire) as usize as *mut FwRingState;
-        if !stats_st.is_null() {
-            shim::flush_inval_range(stats_st.cast::<u8>(), core::mem::size_of::<FwRingState>());
-            // SAFETY: `stats_st` is a valid device-lifetime `FwRingState`.
-            unsafe {
-                let sc = u32::from_le(core::ptr::read_volatile(&raw const (*stats_st).consumer));
-                let sp = u32::from_le(core::ptr::read_volatile(&raw const (*stats_st).producer));
-                if sc != sp && sp < 256 {
-                    core::ptr::write_volatile(&raw mut (*stats_st).consumer, sp.to_le());
-                    shim::clean_range(stats_st.cast::<u8>(), core::mem::size_of::<FwRingState>());
-                    shim::dsb_sy();
+        /* Drain firmware stats ring periodically (every 16 completions) so telemetry
+         * never backs up while avoiding 2 extra cache ops + DSB SY on every completion IRQ. */
+        if (self.completions_total.load(Ordering::Relaxed) & 0xf) == 0 {
+            let stats_st = self.stats_state_ptr.load(Ordering::Acquire) as usize as *mut FwRingState;
+            if !stats_st.is_null() {
+                shim::flush_inval_range(stats_st.cast::<u8>(), core::mem::size_of::<FwRingState>());
+                // SAFETY: `stats_st` is a valid device-lifetime `FwRingState`.
+                unsafe {
+                    let sc = u32::from_le(core::ptr::read_volatile(&raw const (*stats_st).consumer));
+                    let sp = u32::from_le(core::ptr::read_volatile(&raw const (*stats_st).producer));
+                    if sc != sp && sp < 256 {
+                        core::ptr::write_volatile(&raw mut (*stats_st).consumer, sp.to_le());
+                        shim::clean_range(stats_st.cast::<u8>(), core::mem::size_of::<FwRingState>());
+                    }
                 }
             }
         }
@@ -1924,13 +1977,13 @@ impl Firmware {
             put_u64(buf, 0xe08 + d * 8, t);
             put_u64(buf, 0xe20 + d * 8, tx.dm_submitted[d]);
             put_u64(buf, 0xe00, tx.intervals);
-            /* Clean only the 6 modified 64-byte cache lines instead of the full 0xe40 table */
-            shim::clean_range(qos_cpu.add((q * 8) & !63), 64);
-            shim::clean_range(qos_cpu.add((0x400 + q * 4) & !63), 64);
-            shim::clean_range(qos_cpu.add((0x600 + o * 4) & !63), 64);
-            shim::clean_range(qos_cpu.add((0x800 + o * 8) & !63), 64);
-            shim::clean_range(qos_cpu.add((0xc00 + o * 4) & !63), 64);
-            shim::clean_range(qos_cpu.add(0xe00), 64);
+            /* Clean only the 6 modified 64-byte cache lines with a single trailing DSB SY */
+            shim::clean_range_nodsb(qos_cpu.add((q * 8) & !63), 64);
+            shim::clean_range_nodsb(qos_cpu.add((0x400 + q * 4) & !63), 64);
+            shim::clean_range_nodsb(qos_cpu.add((0x600 + o * 4) & !63), 64);
+            shim::clean_range_nodsb(qos_cpu.add((0x800 + o * 8) & !63), 64);
+            shim::clean_range_nodsb(qos_cpu.add((0xc00 + o * 4) & !63), 64);
+            shim::clean_range_nodsb(qos_cpu.add(0xe00), 64);
         }
         shim::dsb_sy();
     }
@@ -2112,7 +2165,6 @@ impl Firmware {
             tx.work_prod[ch] = next;
             core::ptr::write_volatile(&raw mut (*st).producer, next.to_le());
             shim::clean_range(st.cast::<u8>(), core::mem::size_of::<FwRingState>());
-            shim::dsb_sy();
         }
         Ok(())
     }
@@ -2802,7 +2854,7 @@ impl Firmware {
     pub(crate) fn alloc_fw_obj_with_lower(&self, size: usize, lower_gva: u64) -> Result<FwObj> {
         let obj = self.pool.alloc_nosync(size, PTE_GPU_FW_SHARED_RW)?;
         self.uat
-            .map_lower_fw_range(lower_gva, obj.dma, obj.size as u64, PTE_GPU_FW_SHARED_RW)?;
+            .map_lower_fw_pages(lower_gva, &obj.pages, PTE_GPU_FW_SHARED_RW)?;
         self.uat.sync_and_mirror();
         Ok(obj)
     }
@@ -2810,8 +2862,115 @@ impl Firmware {
     pub(crate) fn alloc_fw_obj_with_lower_nosync(&self, size: usize, lower_gva: u64) -> Result<FwObj> {
         let obj = self.pool.alloc_nosync(size, PTE_GPU_FW_SHARED_RW)?;
         self.uat
-            .map_lower_fw_range(lower_gva, obj.dma, obj.size as u64, PTE_GPU_FW_SHARED_RW)?;
+            .map_lower_fw_pages(lower_gva, &obj.pages, PTE_GPU_FW_SHARED_RW)?;
         Ok(obj)
+    }
+
+    /// Retain a retired VM's Classic 27.2 UMA/PB descriptor `FwObj`s per hardware slot
+    /// so firmware never dereferences an unmapped `uma_mgr`/`pb_mgr` pointer until a
+    /// subsequent VM has published and retired in the same hardware slot.
+    pub(crate) fn retire_classic_slot(&self, slot: u32, objs: KVec<FwObj>) {
+        let prev = {
+            let mut tbl = self.classic_retired_uma.lock();
+            tbl[(slot as usize) & 63].replace(objs)
+        };
+        drop(prev);
+    }
+
+    /// Execute the Classic 27.2 (`26B123`) fault/halt recovery handshake on
+    /// `FirmwareData::phase` (`priv_cluster + 0x18000 + 0x5190`): `1 -> 2 -> 3 -> 0`.
+    fn run_classic_recovery(&self) {
+        if self.classic_recovery_active.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let priv_cpu = self.priv_cpu_ptr.load(Ordering::Acquire) as usize as *mut u8;
+        if !priv_cpu.is_null() && self.healthy.load(Ordering::Acquire) {
+            const FWDATA_GEN_OFF: usize = 0x18000 + 0x5180;
+            const FWDATA_PHASE_OFF: usize = 0x18000 + 0x5190;
+            // SAFETY: `priv_cluster` is 0x90000 bytes and stays valid until `shutdown()`.
+            let phase_ptr = unsafe { priv_cpu.add(FWDATA_PHASE_OFF).cast::<u32>() };
+            // SAFETY: `priv_cluster` is 0x90000 bytes and stays valid until `shutdown()`.
+            let gen_ptr = unsafe { priv_cpu.add(FWDATA_GEN_OFF).cast::<u64>() };
+
+            let read_phase = || -> u32 {
+                shim::flush_inval_range(phase_ptr.cast::<u8>(), 64);
+                // SAFETY: `phase_ptr` is within live `priv_cluster`.
+                u32::from_le(unsafe { core::ptr::read_volatile(phase_ptr) })
+            };
+            let write_phase = |val: u32| {
+                // SAFETY: `phase_ptr` is within live `priv_cluster`.
+                unsafe { core::ptr::write_volatile(phase_ptr, val.to_le()) };
+                shim::clean_range(phase_ptr.cast::<u8>(), 64);
+                shim::dsb_sy();
+            };
+
+            /* Step 1: Wait up to 200 ms for firmware to park at phase == 1. */
+            let mut phase = read_phase();
+            let mut waited_ms = 0u32;
+            while phase == 0 && waited_ms < 200 && self.healthy.load(Ordering::Acquire) {
+                fsleep(Delta::from_millis(1));
+                waited_ms += 1;
+                phase = read_phase();
+                if phase == 0 && waited_ms >= 25 {
+                    break;
+                }
+            }
+
+            if phase == 1 && self.healthy.load(Ordering::Acquire) {
+                shim::flush_inval_range(gen_ptr.cast::<u8>(), 64);
+                // SAFETY: `gen_ptr` is within live `priv_cluster`.
+                let fw_gen = u64::from_le(unsafe { core::ptr::read_volatile(gen_ptr) });
+
+                /* Abort pending Classic slots so waiting callers wake with -EIO immediately. */
+                let mut active: KVec<Arc<StampSlot>> = KVec::new();
+                {
+                    let slots = self.slots.lock();
+                    for ent in slots.iter().flatten() {
+                        let _ = active.push(ent.0.clone(), GFP_ATOMIC);
+                    }
+                }
+                for slot in active.iter() {
+                    slot.abort_all(EIO);
+                }
+
+                /* Step 2: Acknowledge halt (`phase = 2`) and wait for firmware cleanup (`phase == 3`). */
+                write_phase(2);
+                let mut ack_ms = 0u32;
+                let mut cur = read_phase();
+                while cur != 3 && ack_ms < 500 && self.healthy.load(Ordering::Acquire) {
+                    fsleep(Delta::from_millis(1));
+                    ack_ms += 1;
+                    cur = read_phase();
+                }
+
+                if cur == 3 {
+                    /* Step 3: Resume firmware (`phase = 0`). */
+                    write_phase(0);
+                    let rgen = self.reset_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                    if !self.raw_dev.is_null() {
+                        // SAFETY: `raw_dev` is live for `Firmware` lifetime.
+                        let dev: &kernel::device::Device =
+                            unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+                        dev_warn!(
+                            dev,
+                            "Classic 27.2 GPU recovery gen={} (reset={}) resumed\n",
+                            fw_gen,
+                            rgen,
+                        );
+                    }
+                } else if !self.raw_dev.is_null() {
+                    // SAFETY: `raw_dev` is live for `Firmware` lifetime.
+                    let dev: &kernel::device::Device =
+                        unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+                    dev_err!(
+                        dev,
+                        "Classic 27.2 GPU recovery timed out waiting for phase 3 (phase={})\n",
+                        cur,
+                    );
+                }
+            }
+        }
+        self.classic_recovery_active.store(false, Ordering::Release);
     }
 
     /// Check out a device-lifetime Classic 27.2 Compute pipe for `qid` (`0..32`).
@@ -3294,6 +3453,8 @@ impl Firmware {
 
     pub(crate) fn shutdown(&self) {
         let was_healthy = self.healthy.swap(false, Ordering::AcqRel);
+        let work = self.classic_recovery_work.swap(0, Ordering::AcqRel) as usize as *mut shim::WorkCtx;
+        shim::work_destroy(work);
         self.abort_all_slots(ENODEV);
         if self.m5_gating_held.swap(false, Ordering::AcqRel)
             && !self.sgx_base.is_null()
@@ -3332,33 +3493,54 @@ impl Firmware {
             }
         }
         if was_healthy {
-            if !pri.is_null() {
-                // SAFETY: `pri` was created by `apple_rtkit_init`.
-                unsafe {
-                    if is_classic {
+            if is_classic {
+                if !pri.is_null() {
+                    // SAFETY: `pri` was created by `apple_rtkit_init`.
+                    unsafe {
                         if bindings::apple_rtkit_idle(pri) != 0 {
                             let _ = bindings::apple_rtkit_poweroff(pri);
                         }
-                    } else {
-                        let _ = bindings::apple_rtkit_idle(pri);
                     }
                 }
-            }
-            if !sec.is_null() {
-                // SAFETY: `sec` was created by `apple_rtkit_init`.
-                unsafe {
-                    if is_classic {
+                if !sec.is_null() {
+                    // SAFETY: `sec` was created by `apple_rtkit_init`.
+                    unsafe {
                         if bindings::apple_rtkit_idle(sec) != 0 {
                             let _ = bindings::apple_rtkit_poweroff(sec);
                         }
-                    } else {
-                        let _ = bindings::apple_rtkit_idle(sec);
+                    }
+                }
+            } else {
+                /* SKSM (G17P / M5): park Secondary FIRST, then Primary via clean shutdown
+                 * so dual-ASC firmware quiesces cleanly before ASC CPUs stop and reprobe works. */
+                if !sec.is_null() {
+                    // SAFETY: `sec` was created by `apple_rtkit_init`.
+                    unsafe {
+                        if bindings::apple_rtkit_shutdown(sec) != 0 {
+                            let _ = bindings::apple_rtkit_idle(sec);
+                        }
+                    }
+                }
+                if !pri.is_null() {
+                    // SAFETY: `pri` was created by `apple_rtkit_init`.
+                    unsafe {
+                        if bindings::apple_rtkit_shutdown(pri) != 0 {
+                            let _ = bindings::apple_rtkit_idle(pri);
+                        }
                     }
                 }
             }
         }
 
-        /* Phase B: Mask mailbox RX, stop ASC CPUs (GFX then GFX1), and free RTKit instances. */
+        /* Phase B: Mask mailbox RX and stop ASC CPUs (Secondary then Primary on SKSM). */
+        if !sec.is_null() {
+            // SAFETY: `sec` is valid until `apple_rtkit_free`.
+            unsafe { bindings::apple_rtkit_set_recv_enabled(sec, false) };
+            let _ = shim::mbox_stop_cpu(self.mbox_sec);
+        } else {
+            let _ = shim::mbox_stop_cpu(self.mbox_sec);
+        }
+
         if !pri.is_null() {
             // SAFETY: `pri` is valid until `apple_rtkit_free`.
             unsafe { bindings::apple_rtkit_set_recv_enabled(pri, false) };
@@ -3378,30 +3560,46 @@ impl Firmware {
                     let _ = core::ptr::read_volatile(p);
                 }
             }
-            // SAFETY: `pri` is idle and its ASC CPU is stopped.
-            unsafe { bindings::apple_rtkit_free(pri) };
         } else if !shim::mbox_stop_cpu(self.mbox_pri) {
             self.halt_asc_cpu();
         }
-        let cpri = self.cookie_pri.swap(0, Ordering::AcqRel) as *mut RtkitCookie;
-        if !cpri.is_null() {
-            // SAFETY: reclaim `KBox<RtkitCookie>` after `apple_rtkit_free`.
-            let _ = unsafe { KBox::from_raw(cpri) };
+
+        /* Disable G17 GPU-to-fabric bridge AFTER both ASC CPUs stop and BEFORE
+         * apple_rtkit_free releases mailbox power references (required for M5 reprobe). */
+        if !is_classic
+            && self.spec.has_flag(CHIP_F_FABRIC_BRIDGE)
+            && !self.sgx_base.is_null()
+            && self.sgx_size > (regs::SGX_G17_BRIDGE_CTRL_1 + 4) as u64
+        {
+            for off in [regs::SGX_G17_BRIDGE_CTRL_0, regs::SGX_G17_BRIDGE_CTRL_1] {
+                // SAFETY: bounds checked above.
+                unsafe {
+                    let p = self.sgx_base.add(off).cast::<u32>();
+                    let v = core::ptr::read_volatile(p);
+                    core::ptr::write_volatile(p, v & !1);
+                }
+            }
+            shim::dsb_sy();
         }
 
         if !sec.is_null() {
-            // SAFETY: `sec` is valid until `apple_rtkit_free`.
-            unsafe { bindings::apple_rtkit_set_recv_enabled(sec, false) };
-            let _ = shim::mbox_stop_cpu(self.mbox_sec);
             // SAFETY: `sec` is idle and its ASC CPU is stopped.
             unsafe { bindings::apple_rtkit_free(sec) };
-        } else {
-            let _ = shim::mbox_stop_cpu(self.mbox_sec);
         }
         let csec = self.cookie_sec.swap(0, Ordering::AcqRel) as *mut RtkitCookie;
         if !csec.is_null() {
             // SAFETY: reclaim `KBox<RtkitCookie>` after `apple_rtkit_free`.
             let _ = unsafe { KBox::from_raw(csec) };
+        }
+
+        if !pri.is_null() {
+            // SAFETY: `pri` is idle and its ASC CPU is stopped.
+            unsafe { bindings::apple_rtkit_free(pri) };
+        }
+        let cpri = self.cookie_pri.swap(0, Ordering::AcqRel) as *mut RtkitCookie;
+        if !cpri.is_null() {
+            // SAFETY: reclaim `KBox<RtkitCookie>` after `apple_rtkit_free`.
+            let _ = unsafe { KBox::from_raw(cpri) };
         }
         {
             let mut cg = self.sksm_comp_graphs.lock();
@@ -3415,6 +3613,12 @@ impl Firmware {
                 let _ = slot.take();
             }
             rg.in_use = 0;
+        }
+        {
+            let mut ru = self.classic_retired_uma.lock();
+            for slot in ru.iter_mut() {
+                let _ = slot.take();
+            }
         }
     }
 }

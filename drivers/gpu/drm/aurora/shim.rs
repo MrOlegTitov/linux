@@ -24,6 +24,16 @@ pub(crate) struct ClpcCtx {
     _opaque: [u8; 0],
 }
 
+#[repr(C)]
+pub(crate) struct FwMemHandle {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+pub(crate) struct WorkCtx {
+    _opaque: [u8; 0],
+}
+
 #[allow(improper_ctypes)]
 extern "C" {
     fn aurora_shim_pm_attach(
@@ -57,9 +67,26 @@ extern "C" {
         dma_out: *mut u64,
     ) -> *mut c_void;
     fn aurora_shim_dma_free(dev: *mut bindings::device, size: usize, cpu: *mut c_void, dma: u64);
+    fn aurora_shim_fw_alloc(
+        dev: *mut bindings::device,
+        size: usize,
+        pages_out: *mut u64,
+        max_pages: usize,
+        handle_out: *mut *mut FwMemHandle,
+    ) -> *mut c_void;
+    fn aurora_shim_fw_free(handle: *mut FwMemHandle);
+    fn aurora_shim_work_alloc(
+        fn_cb: unsafe extern "C" fn(*mut c_void),
+        ctx: *mut c_void,
+    ) -> *mut WorkCtx;
+    fn aurora_shim_work_queue(work_ctx: *mut WorkCtx) -> bool;
+    fn aurora_shim_work_destroy(work_ctx: *mut WorkCtx);
     fn aurora_shim_clean_range(addr: *const c_void, len: usize);
+    fn aurora_shim_clean_range_nodsb(addr: *const c_void, len: usize);
     fn aurora_shim_flush_inval_range(addr: *const c_void, len: usize);
+    fn aurora_shim_flush_inval_range_nodsb(addr: *const c_void, len: usize);
     fn aurora_shim_dsb_sy();
+    fn aurora_shim_fence_is_signaled(fence: *mut bindings::dma_fence) -> bool;
     fn aurora_shim_tlbi_vmalle1os();
     fn aurora_shim_tlbi_aside1os(asid: u32);
     fn aurora_shim_tlbi_vae1os(asid: u32, va: u64);
@@ -313,10 +340,73 @@ pub(crate) fn dma_free(dev: *mut bindings::device, size: usize, cpu: *mut u8, dm
     }
 }
 
+pub(crate) fn fw_alloc(
+    dev: *mut bindings::device,
+    size: usize,
+) -> Option<(*mut u8, KVec<u64>, *mut FwMemHandle)> {
+    let nr_pages = (size + crate::chip::PAGE_SIZE - 1) / crate::chip::PAGE_SIZE;
+    if nr_pages == 0 {
+        return None;
+    }
+    let mut pages = KVec::with_capacity(nr_pages, GFP_KERNEL).ok()?;
+    for _ in 0..nr_pages {
+        pages.push(0, GFP_KERNEL).ok()?;
+    }
+    let mut handle = core::ptr::null_mut();
+    // SAFETY: `pages` holds `nr_pages` entries and `handle` is a valid stack out-pointer.
+    let cpu = unsafe {
+        aurora_shim_fw_alloc(dev, size, pages.as_mut_ptr(), nr_pages, &mut handle)
+    };
+    if cpu.is_null() || handle.is_null() {
+        return None;
+    }
+    Some((cpu.cast::<u8>(), pages, handle))
+}
+
+#[inline]
+pub(crate) fn fw_free(handle: *mut FwMemHandle) {
+    if !handle.is_null() {
+        // SAFETY: `handle` was returned by `fw_alloc`.
+        unsafe { aurora_shim_fw_free(handle) };
+    }
+}
+
+#[inline]
+pub(crate) fn work_alloc(
+    fn_cb: unsafe extern "C" fn(*mut c_void),
+    ctx: *mut c_void,
+) -> *mut WorkCtx {
+    // SAFETY: caller ensures `ctx` remains valid until `work_destroy` completes.
+    unsafe { aurora_shim_work_alloc(fn_cb, ctx) }
+}
+
+#[inline]
+pub(crate) fn work_queue(work_ctx: *mut WorkCtx) -> bool {
+    if work_ctx.is_null() {
+        return false;
+    }
+    // SAFETY: `work_ctx` was returned by `work_alloc` and not yet destroyed.
+    unsafe { aurora_shim_work_queue(work_ctx) }
+}
+
+#[inline]
+pub(crate) fn work_destroy(work_ctx: *mut WorkCtx) {
+    if !work_ctx.is_null() {
+        // SAFETY: `work_ctx` was returned by `work_alloc`.
+        unsafe { aurora_shim_work_destroy(work_ctx) };
+    }
+}
+
 #[inline]
 pub(crate) fn clean_range(addr: *const u8, len: usize) {
     // SAFETY: caller guarantees `[addr, addr + len)` is a mapped kernel range.
     unsafe { aurora_shim_clean_range(addr.cast::<c_void>(), len) };
+}
+
+#[inline]
+pub(crate) fn clean_range_nodsb(addr: *const u8, len: usize) {
+    // SAFETY: caller guarantees `[addr, addr + len)` is a mapped kernel range.
+    unsafe { aurora_shim_clean_range_nodsb(addr.cast::<c_void>(), len) };
 }
 
 #[inline]
@@ -326,9 +416,21 @@ pub(crate) fn flush_inval_range(addr: *const u8, len: usize) {
 }
 
 #[inline]
+pub(crate) fn flush_inval_range_nodsb(addr: *const u8, len: usize) {
+    // SAFETY: caller guarantees `[addr, addr + len)` is a mapped kernel range.
+    unsafe { aurora_shim_flush_inval_range_nodsb(addr.cast::<c_void>(), len) };
+}
+
+#[inline]
 pub(crate) fn dsb_sy() {
     // SAFETY: memory barrier instruction with no preconditions.
     unsafe { aurora_shim_dsb_sy() };
+}
+
+#[inline]
+pub(crate) fn fence_is_signaled(fence: *mut bindings::dma_fence) -> bool {
+    // SAFETY: caller passes a live referenced `struct dma_fence`.
+    unsafe { aurora_shim_fence_is_signaled(fence) }
 }
 
 #[inline]

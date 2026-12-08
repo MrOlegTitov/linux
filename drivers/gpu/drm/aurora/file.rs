@@ -75,6 +75,43 @@ impl AuroraFile {
             .ok_or(ENOENT)
     }
 
+    /// Unbind a closing GEM BO from its owning VM (or all VMs on this file for
+    /// shared BOs) outside `self.vms.lock()`, matching native DRM `GEM_CLOSE`
+    /// semantics so recycled VAs never hit stale mappings and userptr pins drop
+    /// immediately on close.
+    pub(crate) fn unbind_bo_all_vms(
+        &self,
+        bo_raw: *const bindings::drm_gem_object,
+        owner_vm_id: u32,
+    ) {
+        if owner_vm_id != 0 {
+            let vm = {
+                let g = self.vms.lock();
+                g.iter().find(|v| v.id == owner_vm_id).cloned()
+            };
+            if let Some(v) = vm {
+                v.unbind_bo(bo_raw);
+            }
+            return;
+        }
+        let mut snapshot: [Option<Arc<Vm>>; MAX_VMS_PER_FILE] = [const { None }; MAX_VMS_PER_FILE];
+        let mut count = 0usize;
+        {
+            let g = self.vms.lock();
+            for v in g.iter() {
+                if count < snapshot.len() {
+                    snapshot[count] = Some(v.clone());
+                    count += 1;
+                }
+            }
+        }
+        for slot in snapshot[..count].iter_mut() {
+            if let Some(v) = slot.take() {
+                v.unbind_bo(bo_raw);
+            }
+        }
+    }
+
     /* 1. DRM_IOCTL_AURORA_GET_INFO (LOCKLESS) */
     pub(crate) fn get_info(
         _dev: &AuroraDrmDevice<drm::Registered>,
@@ -321,6 +358,9 @@ impl AuroraFile {
                 .value()
                 .clamp(500, 60_000);
             for f in wait_fences.iter() {
+                if crate::shim::fence_is_signaled(f.raw()) {
+                    continue;
+                }
                 // SAFETY: `f.raw()` is a live referenced `struct dma_fence`.
                 let ret = unsafe {
                     bindings::dma_fence_wait_timeout(

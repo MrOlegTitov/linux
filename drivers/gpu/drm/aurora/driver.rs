@@ -192,7 +192,8 @@ impl platform::Driver for AuroraPlatformDriver {
             let sgx = IoRegion::ioremap(raw_pdev, 1, Some(c"sgx")).ok_or(ENODEV)?;
 
             let mem_pct = crate::module_parameters::mem_limit_pct.value();
-            let soft_faults = crate::module_parameters::soft_faults.value() != 0;
+            let sf_param = crate::module_parameters::soft_faults.value();
+            let soft_faults = sf_param == 1 || (sf_param == 2 && spec.gpu_gen >= 16);
             let topo = Topology::discover(&mut spec, sgx.base, sgx.size, mem_pct, soft_faults);
             let mut min_sram_uv = [0u32; 1];
             let sram_floor_mv = if crate::shim::of_read_u32_array(
