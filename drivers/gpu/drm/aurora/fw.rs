@@ -138,11 +138,35 @@ struct SksmRenderGraphPool {
 }
 
 /// Device-wide Classic 27.2 cross-VM engine activity tracker:
-/// prevents cross-VM Compute/Render overlap and shared Compute `uma_slot=1` contention
+/// atomically prevents cross-VM Compute/Render overlap and shared Compute `uma_slot=1` contention
 /// while preserving full cross-VM Render parallelism across distinct pairs.
 struct ClassicEngineTrack {
-    active_comp: Option<(u32, Fence)>,
+    active_comps: KVec<(u32, Fence)>,
     active_renders: KVec<(u32, Fence)>,
+    pub_comps: KVec<u32>,
+    pub_renders: KVec<u32>,
+}
+
+/// RAII claim held across Classic 27.2 submission publication so no competing VM
+/// can slip through `classic_begin_*` before `classic_note_*` publishes the fence.
+pub(crate) struct ClassicSubmitGuard<'a> {
+    fw: &'a Firmware,
+    vm_id: u32,
+    is_compute: bool,
+}
+
+impl Drop for ClassicSubmitGuard<'_> {
+    fn drop(&mut self) {
+        let mut tr = self.fw.classic_engine_track.lock();
+        let list = if self.is_compute {
+            &mut tr.pub_comps
+        } else {
+            &mut tr.pub_renders
+        };
+        if let Some(pos) = list.iter().position(|&id| id == self.vm_id) {
+            let _ = list.swap_remove(pos);
+        }
+    }
 }
 
 /// RAII exclusion guard preventing concurrent ring/PointerBlock mutation during firmware recovery.
@@ -804,8 +828,10 @@ impl Firmware {
                     pipes: [const { None }; CLASSIC_RENDER_MAX_PAIRS],
                 }),
                 classic_engine_track <- new_mutex!(ClassicEngineTrack {
-                    active_comp: None,
+                    active_comps: KVec::new(),
                     active_renders: KVec::new(),
+                    pub_comps: KVec::new(),
+                    pub_renders: KVec::new(),
                 }),
                 sksm_comp_graphs <- new_mutex!([const { None }; 32]),
                 sksm_render_graphs <- new_mutex!(SksmRenderGraphPool {
@@ -3243,6 +3269,83 @@ impl Firmware {
         false
     }
 
+    /// Release an SKSM FreeList (`buffer_slot`, `generation`) via DevCtl `FreeListRelease (0x2e)`
+    /// before detaching a queue from its VM/ASID so firmware never retains a stale `(asid, fl_slot)`
+    /// binding across ASID reuse or recovery. Does NOT increment `POWER_ASSERT_TALLY`.
+    pub(crate) fn sksm_release_freelist(&self, fl_gen: u64, fl_slot: u32) -> bool {
+        if !self.is_healthy() || fl_gen == 0 {
+            return false;
+        }
+        let rtk = self.rtk_pri.load(Ordering::Acquire) as *mut bindings::apple_rtkit;
+        if rtk.is_null() {
+            return false;
+        }
+        let (ctrl_st, ring) = {
+            let store = self.init_store.lock();
+            match store.as_ref() {
+                Some(owned) => (owned.data.pri_ctrl_state, owned.data.pri_devctl_ring),
+                None => return false,
+            }
+        };
+        if ctrl_st.is_null() || ring.is_null() {
+            return false;
+        }
+
+        let next = {
+            let mut tx = self.sksm_tx.lock();
+            let prod = tx.devctl_prod & 0xff;
+            // SAFETY: `ring` has 256 0x40-byte `FwDevctlRec` slots.
+            unsafe {
+                let rec = ring.add(prod as usize).cast::<u8>();
+                let slice =
+                    core::slice::from_raw_parts_mut(rec, core::mem::size_of::<FwDevctlRec>());
+                slice.fill(0);
+                put_u32(slice, 0x00, abi::DEVCTL_FREELIST_RELEASE);
+                put_u64(slice, 0x04, fl_gen);
+                put_u32(slice, 0x0c, fl_slot);
+                shim::clean_range(rec, core::mem::size_of::<FwDevctlRec>());
+                shim::dsb_sy();
+
+                let n = (prod + 1) & 0xff;
+                tx.devctl_prod = n;
+                core::ptr::write_volatile(&raw mut (*ctrl_st).producer, n.to_le());
+                shim::clean_range(ctrl_st.cast::<u8>(), core::mem::size_of::<FwRingState>());
+                shim::dsb_sy();
+                n
+            }
+        };
+
+        // SAFETY: `rtk` is live.
+        if unsafe {
+            bindings::apple_rtkit_send_message(
+                rtk,
+                regs::EP_DOORBELL,
+                CLASSIC_DEVCTL_DB,
+                core::ptr::null_mut(),
+                false,
+            )
+        } != 0
+        {
+            return false;
+        }
+
+        for _ in 0..4000 {
+            if !self.is_healthy() {
+                return false;
+            }
+            shim::flush_inval_range(ctrl_st.cast::<u8>(), core::mem::size_of::<FwRingState>());
+            // SAFETY: `ctrl_st` is a valid device-lifetime `FwRingState`.
+            let cons = unsafe {
+                u32::from_le(core::ptr::read_volatile(&raw const (*ctrl_st).consumer))
+            };
+            if cons == next {
+                return true;
+            }
+            fsleep(Delta::from_micros(50));
+        }
+        false
+    }
+
     /// Allocate a fresh monotonic PB token so recycled SKSM render graphs never repeat
     /// an old `(context_id, pb_token)` identity across VM switches.
     #[inline]
@@ -3302,55 +3405,131 @@ impl Firmware {
         Ok(())
     }
 
-    /// Classic 27.2 cross-VM safety: wait for any active Compute or Render of another VM
-    /// before publishing a Compute command (protects shared compute `uma_slot = 1` and prevents
-    /// cross-VM compute/render overlap).
-    pub(crate) fn classic_wait_before_compute(&self, vm_id: u32, wait_ms: u32) -> Result {
-        let mut to_wait: KVec<Fence> = KVec::new();
-        {
-            let mut tr = self.classic_engine_track.lock();
-            if let Some((cid, ref f)) = tr.active_comp {
-                if shim::fence_is_signaled(f.raw()) {
-                    tr.active_comp = None;
-                } else if cid != vm_id {
-                    let _ = to_wait.push(f.clone(), GFP_KERNEL);
-                }
+    /// Classic 27.2 cross-VM safety: atomically wait for any active or mid-publish Compute
+    /// or Render of another VM and hold a publish claim until `classic_note_compute()` runs
+    /// (protects shared compute `uma_slot = 1` and eliminates cross-VM compute/render races).
+    pub(crate) fn classic_begin_compute(
+        &self,
+        vm_id: u32,
+        wait_ms: u32,
+    ) -> Result<ClassicSubmitGuard<'_>> {
+        let mut pub_wait_us = 0u32;
+        let max_pub_wait_us = wait_ms.saturating_mul(1000);
+        loop {
+            if !self.is_healthy() {
+                return Err(EIO);
             }
-            let mut i = 0usize;
-            while i < tr.active_renders.len() {
-                if shim::fence_is_signaled(tr.active_renders[i].1.raw()) {
-                    let _ = tr.active_renders.swap_remove(i);
-                } else {
-                    if tr.active_renders[i].0 != vm_id {
-                        let _ = to_wait.push(tr.active_renders[i].1.clone(), GFP_KERNEL);
+            let mut to_wait: KVec<Fence> = KVec::new();
+            let peer_pub = {
+                let mut tr = self.classic_engine_track.lock();
+                let mut i = 0usize;
+                while i < tr.active_comps.len() {
+                    if shim::fence_is_signaled(tr.active_comps[i].1.raw()) {
+                        let _ = tr.active_comps.swap_remove(i);
+                    } else {
+                        if tr.active_comps[i].0 != vm_id {
+                            let _ = to_wait.push(tr.active_comps[i].1.clone(), GFP_KERNEL);
+                        }
+                        i += 1;
                     }
-                    i += 1;
                 }
+                let mut j = 0usize;
+                while j < tr.active_renders.len() {
+                    if shim::fence_is_signaled(tr.active_renders[j].1.raw()) {
+                        let _ = tr.active_renders.swap_remove(j);
+                    } else {
+                        if tr.active_renders[j].0 != vm_id {
+                            let _ = to_wait.push(tr.active_renders[j].1.clone(), GFP_KERNEL);
+                        }
+                        j += 1;
+                    }
+                }
+                let peer = tr.pub_comps.iter().any(|&id| id != vm_id)
+                    || tr.pub_renders.iter().any(|&id| id != vm_id);
+                if to_wait.is_empty() && !peer {
+                    tr.pub_comps.push(vm_id, GFP_KERNEL)?;
+                    return Ok(ClassicSubmitGuard {
+                        fw: self,
+                        vm_id,
+                        is_compute: true,
+                    });
+                }
+                peer
+            };
+            if !to_wait.is_empty() {
+                Self::wait_fence_list(&to_wait, wait_ms)?;
+            } else if peer_pub {
+                if pub_wait_us >= max_pub_wait_us {
+                    return Err(ETIMEDOUT);
+                }
+                fsleep(Delta::from_micros(50));
+                pub_wait_us = pub_wait_us.saturating_add(50);
             }
         }
-        Self::wait_fence_list(&to_wait, wait_ms)
     }
 
-    /// Classic 27.2 cross-VM safety: wait for any active Compute of another VM before publishing
-    /// a Render command. Renders of different VMs on distinct pairs still overlap in parallel.
-    pub(crate) fn classic_wait_before_render(&self, vm_id: u32, wait_ms: u32) -> Result {
-        let mut to_wait: KVec<Fence> = KVec::new();
-        {
-            let mut tr = self.classic_engine_track.lock();
-            if let Some((cid, ref f)) = tr.active_comp {
-                if shim::fence_is_signaled(f.raw()) {
-                    tr.active_comp = None;
-                } else if cid != vm_id {
-                    let _ = to_wait.push(f.clone(), GFP_KERNEL);
+    /// Classic 27.2 cross-VM safety: atomically wait for any active or mid-publish Compute of
+    /// another VM and hold a render publish claim until `classic_note_render()` runs. Renders
+    /// of different VMs on distinct pairs still overlap in parallel.
+    pub(crate) fn classic_begin_render(
+        &self,
+        vm_id: u32,
+        wait_ms: u32,
+    ) -> Result<ClassicSubmitGuard<'_>> {
+        let mut pub_wait_us = 0u32;
+        let max_pub_wait_us = wait_ms.saturating_mul(1000);
+        loop {
+            if !self.is_healthy() {
+                return Err(EIO);
+            }
+            let mut to_wait: KVec<Fence> = KVec::new();
+            let peer_pub = {
+                let mut tr = self.classic_engine_track.lock();
+                let mut i = 0usize;
+                while i < tr.active_comps.len() {
+                    if shim::fence_is_signaled(tr.active_comps[i].1.raw()) {
+                        let _ = tr.active_comps.swap_remove(i);
+                    } else {
+                        if tr.active_comps[i].0 != vm_id {
+                            let _ = to_wait.push(tr.active_comps[i].1.clone(), GFP_KERNEL);
+                        }
+                        i += 1;
+                    }
                 }
+                let peer = tr.pub_comps.iter().any(|&id| id != vm_id);
+                if to_wait.is_empty() && !peer {
+                    tr.pub_renders.push(vm_id, GFP_KERNEL)?;
+                    return Ok(ClassicSubmitGuard {
+                        fw: self,
+                        vm_id,
+                        is_compute: false,
+                    });
+                }
+                peer
+            };
+            if !to_wait.is_empty() {
+                Self::wait_fence_list(&to_wait, wait_ms)?;
+            } else if peer_pub {
+                if pub_wait_us >= max_pub_wait_us {
+                    return Err(ETIMEDOUT);
+                }
+                fsleep(Delta::from_micros(50));
+                pub_wait_us = pub_wait_us.saturating_add(50);
             }
         }
-        Self::wait_fence_list(&to_wait, wait_ms)
     }
 
     pub(crate) fn classic_note_compute(&self, vm_id: u32, fence: Fence) {
         let mut tr = self.classic_engine_track.lock();
-        tr.active_comp = Some((vm_id, fence));
+        let mut i = 0usize;
+        while i < tr.active_comps.len() {
+            if shim::fence_is_signaled(tr.active_comps[i].1.raw()) {
+                let _ = tr.active_comps.swap_remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        let _ = tr.active_comps.push((vm_id, fence), GFP_KERNEL);
     }
 
     pub(crate) fn classic_note_render(&self, vm_id: u32, fence: Fence) {
@@ -4423,8 +4602,10 @@ impl Firmware {
         self.sec_event_ring_ptr.store(0, Ordering::Release);
         {
             let mut tr = self.classic_engine_track.lock();
-            tr.active_comp = None;
+            tr.active_comps.clear();
             tr.active_renders.clear();
+            tr.pub_comps.clear();
+            tr.pub_renders.clear();
         }
         let _ = self.classic_comp_pool.lock().take();
     }

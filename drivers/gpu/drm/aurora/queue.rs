@@ -111,6 +111,7 @@ pub(crate) struct SksmComputeGraph {
     pool_gva: u64,
     pool_bytes: usize,
     fl_slot: u32,
+    fl_gen: u64,
     item_prod: u32,
     last_target_stamp: u32,
     submitted: u64,
@@ -367,7 +368,12 @@ impl SksmComputeGraph {
             (bo, total)
         };
 
-        /* Initialize ctx_state: Scheduler (+0x0000), WorkNode 0 (+0x4000), submitted (+0x8000), WorkHead (+0x8100) */
+        /* Initialize ctx_state:
+         *  +0x0000: Scheduler (16 KiB)
+         *  +0x4000 + s*0x100: independent WorkNode[s] per compute slot so firmware retires
+         *                     every kick's stamp immediately (never blocked by later kicks!)
+         *  +0x8100: WorkHead
+         *  +0x8200 + s*0x40: per-slot submitted u32 counter (own 64 B cacheline) */
         let scheduler_va = ctx_state.gpu_va;
         let work_head_va = ctx_state.gpu_va + 0x8100;
         // SAFETY: `ctx_state` is 48 KiB coherent DMA memory.
@@ -377,11 +383,14 @@ impl SksmComputeGraph {
             put_u64(cs, 0x0000, 0x0000_0100_0000_ffff);
             put_u64(cs, 0x0020, 0x0002_0000_0000_0000);
             put_u64(cs, 0x0030, 0x0000_0000_ff00_0000);
-            /* WorkNode 0 at +0x4000 */
-            put_u64(cs, 0x4000, ctx_state.gpu_va + 0x8000);
-            put_u32(cs, 0x4008, 0); /* word */
-            put_u32(cs, 0x400c, 0); /* completed */
-            put_u32(cs, 0x4010, 0x50); /* threshold */
+            for s in 0..SKSM_COMP_SLOTS {
+                let wn_off = 0x4000 + s * 0x100;
+                let cnt_off = 0x8200 + s * 0x40;
+                put_u64(cs, wn_off + 0x00, ctx_state.gpu_va + cnt_off as u64);
+                put_u32(cs, wn_off + 0x08, 0); /* word */
+                put_u32(cs, wn_off + 0x0c, 0); /* completed */
+                put_u32(cs, wn_off + 0x10, 0x50); /* threshold */
+            }
             /* WorkHead at +0x8100 */
             put_u64(cs, 0x8108, work_head_va);
         }
@@ -463,6 +472,7 @@ impl SksmComputeGraph {
                 pool_gva,
                 pool_bytes,
                 fl_slot,
+                fl_gen: 1,
                 item_prod: 0,
                 last_target_stamp: 0,
                 submitted: 0,
@@ -556,6 +566,7 @@ pub(crate) struct SksmRenderGraph {
     pb_slot: u32,
     pb_token: u64,
     fl_slot: u32,
+    fl_gen: u64,
     ta_kick_ring: FwObj,
     ta_kick_gva: u64,
     fs_kick_ring: FwObj,
@@ -962,7 +973,12 @@ impl SksmRenderGraph {
                 (bo, total)
             };
 
-            /* Initialize ctx_state: Scheduler (+0x0000), KickRecord/WorkNode (+0x4000), submitted (+0x8000), shared WorkHead (+0x8100) */
+            /* Initialize ctx_state:
+             *  +0x0000: Scheduler (16 KiB)
+             *  +0x4000 + s*0x100: independent KickRecord/WorkNode[s] per render slot so firmware
+             *                     retires each pass's stamp immediately upon completion
+             *  +0x8100: shared WorkHead
+             *  +0x8200 + s*0x40: per-slot submitted u32 counter (own 64 B cacheline) */
             let scheduler_va = ctx_state.gpu_va;
             let work_head_va = ctx_state.gpu_va + 0x8100;
             // SAFETY: `ctx_state` is 48 KiB coherent DMA memory.
@@ -972,11 +988,14 @@ impl SksmRenderGraph {
                 put_u64(cs, 0x0000, 0x0000_0100_0000_ffff);
                 put_u64(cs, 0x0020, 0x0002_0000_0000_0000);
                 put_u64(cs, 0x0030, 0x0000_0000_ff00_0000);
-                /* KickRecord / WorkNode at +0x4000 */
-                put_u64(cs, 0x4000, ctx_state.gpu_va + 0x8000);
-                put_u32(cs, 0x4008, 0);
-                put_u32(cs, 0x400c, 0);
-                put_u32(cs, 0x4010, 0x50);
+                for s in 0..SKSM_RENDER_SLOTS {
+                    let wn_off = 0x4000 + s * 0x100;
+                    let cnt_off = 0x8200 + s * 0x40;
+                    put_u64(cs, wn_off + 0x00, ctx_state.gpu_va + cnt_off as u64);
+                    put_u32(cs, wn_off + 0x08, 0);
+                    put_u32(cs, wn_off + 0x0c, 0);
+                    put_u32(cs, wn_off + 0x10, 0x50);
+                }
                 put_u64(cs, 0x8108, work_head_va);
             }
             ctx_state.clean_all();
@@ -1061,6 +1080,7 @@ impl SksmRenderGraph {
                     pb_slot,
                     pb_token: fw.next_pb_token(),
                     fl_slot,
+                    fl_gen: 1,
                     ta_kick_ring,
                     ta_kick_gva,
                     fs_kick_ring,
@@ -1794,14 +1814,17 @@ impl Queue {
                 }
             }
 
-            /* Classic cross-VM waits also run before enter_kick_gate so recovery never stalls on them. */
-            if self.spec.is_classic() {
+            /* Classic cross-VM waits run before enter_kick_gate so recovery never stalls on them,
+             * and keep an atomic publish claim alive until classic_note_{compute,render}() runs. */
+            let _classic_guard = if self.spec.is_classic() {
                 if is_compute {
-                    self.fw.classic_wait_before_compute(self.vm.id, wait_ms)?;
+                    Some(self.fw.classic_begin_compute(self.vm.id, wait_ms)?)
                 } else {
-                    self.fw.classic_wait_before_render(self.vm.id, wait_ms)?;
+                    Some(self.fw.classic_begin_render(self.vm.id, wait_ms)?)
                 }
-            }
+            } else {
+                None
+            };
 
             let _kick_guard = match self.fw.enter_kick_gate() {
                 Ok(guard) => guard,
@@ -2026,7 +2049,6 @@ impl Queue {
                     let qos_share: u32 = 8192;
                     let qos_slot = self.qid;
                     let scheduler_va = sc.ctx_state.gpu_va;
-                    let work_node_va = sc.ctx_state.gpu_va + 0x4000;
 
                     /* M5 first-time empty channel installation (or cross-ASID reconfig) */
                     if is_m5 && (!sc.m5_installed || sc.needs_reconfig) {
@@ -2104,6 +2126,9 @@ impl Queue {
                     let dslot = (sc.submitted as usize) % SKSM_COMP_SLOTS;
                     let rslot = dslot;
                     sc.submitted = sc.submitted.wrapping_add(1);
+                    let wn_off = 0x4000 + dslot * 0x100;
+                    let wn_cnt_off = 0x8200 + dslot * 0x40;
+                    let work_node_va = sc.ctx_state.gpu_va + wn_off as u64;
 
                     let desc_off = dslot * SKSM_COMP_DESC_STRIDE;
                     let desc_fw_va = sc.descriptors.gpu_va + desc_off as u64;
@@ -2117,13 +2142,13 @@ impl Queue {
                     sc.last_target_stamp = target_stamp;
                     let support_va = sc.support.gpu_va;
 
-                    /* Increment WorkNode submitted counter (+0x8000) and pool submitted counter */
-                    // SAFETY: `ctx_state + 0x8000` and `fl_state + 0x00` are valid coherent cells.
+                    /* Increment this slot's independent WorkNode submitted counter and pool submitted counter */
+                    // SAFETY: `ctx_state + wn_cnt_off` and `fl_state + 0x00` are valid coherent cells.
                     unsafe {
-                        let wn_cnt = sc.ctx_state.cpu.add(0x8000).cast::<u32>();
+                        let wn_cnt = sc.ctx_state.cpu.add(wn_cnt_off).cast::<u32>();
                         let nv = u32::from_le(core::ptr::read_volatile(wn_cnt)).wrapping_add(1);
                         core::ptr::write_volatile(wn_cnt, nv.to_le());
-                        sc.ctx_state.clean_range_nodsb(0x8000, 64);
+                        sc.ctx_state.clean_range_nodsb(wn_cnt_off, 64);
 
                         let fp = sc.fl_state.cpu.cast::<u64>();
                         let fv = u64::from_le(core::ptr::read_volatile(fp)).wrapping_add(1);
@@ -2219,7 +2244,7 @@ impl Queue {
                                 policy,
                                 self.vm.asid,
                                 sc.fl_ctrl.gpu_va,
-                                1,
+                                sc.fl_gen,
                                 sc.fl_slot,
                                 scheduler_va,
                                 qos_slot,
@@ -2806,7 +2831,6 @@ impl Queue {
                 let qos_share: u32 = 8192;
                 let qos_slot = sr.ta_qid;
                 let scheduler_va = sr.ctx_state.gpu_va;
-                let kick_record_va = sr.ctx_state.gpu_va + 0x4000;
                 let pb_va = sr.pb_graph.gpu_va;
 
                 /* M5 cold-install (or cross-ASID reconfig on recycled graph) before render kick */
@@ -2830,7 +2854,7 @@ impl Queue {
                             policy,
                             self.vm.asid,
                             sr.fl_ctrl.gpu_va,
-                            1,
+                            sr.fl_gen,
                             sr.fl_slot,
                             scheduler_va,
                             qos_slot,
@@ -2855,7 +2879,7 @@ impl Queue {
                             policy,
                             self.vm.asid,
                             sr.fl_ctrl.gpu_va,
-                            1,
+                            sr.fl_gen,
                             sr.fl_slot,
                             scheduler_va,
                             qos_slot,
@@ -2918,6 +2942,9 @@ impl Queue {
                 let pass_seq = (kick_ts & 0xff) as u8;
                 let rslot = (ordinal as usize) % SKSM_RENDER_SLOTS;
                 sr.submitted = sr.submitted.wrapping_add(1);
+                let wn_off = 0x4000 + rslot * 0x100;
+                let wn_cnt_off = 0x8200 + rslot * 0x40;
+                let kick_record_va = sr.ctx_state.gpu_va + wn_off as u64;
 
                 let desc_off = rslot * SKSM_RENDER_DESC_STRIDE;
                 let ta_desc_fw_va = sr.descriptors.gpu_va + desc_off as u64;
@@ -3129,7 +3156,7 @@ impl Queue {
                             policy,
                             self.vm.asid,
                             sr.fl_ctrl.gpu_va,
-                            1,
+                            sr.fl_gen,
                             sr.fl_slot,
                             scheduler_va,
                             qos_slot,
@@ -3154,7 +3181,7 @@ impl Queue {
                             policy,
                             self.vm.asid,
                             sr.fl_ctrl.gpu_va,
-                            1,
+                            sr.fl_gen,
                             sr.fl_slot,
                             scheduler_va,
                             qos_slot,
@@ -3295,12 +3322,12 @@ impl Queue {
                     }
 
                     /* Commit accounting counters & publish TA items before releasing power hold */
-                    // SAFETY: `pb_counter_off + 4`, `ctx_state + 0x8000`, `fl_state + 0` are coherent cells.
+                    // SAFETY: `pb_counter_off`, `ctx_state + wn_cnt_off`, `fl_state + 0` are coherent cells.
                     unsafe {
-                        let wn_cnt = sr.ctx_state.cpu.add(0x8000).cast::<u32>();
+                        let wn_cnt = sr.ctx_state.cpu.add(wn_cnt_off).cast::<u32>();
                         let nv = u32::from_le(core::ptr::read_volatile(wn_cnt)).wrapping_add(2);
                         core::ptr::write_volatile(wn_cnt, nv.to_le());
-                        sr.ctx_state.clean_range(0x8000, 64);
+                        sr.ctx_state.clean_range(wn_cnt_off, 64);
 
                         let fp = sr.fl_state.cpu.cast::<u64>();
                         let fv = u64::from_le(core::ptr::read_volatile(fp)).wrapping_add(2);
@@ -3371,10 +3398,10 @@ impl Queue {
                             qos_slot,
                             fs_rce,
                         );
-                        let wn_cnt = sr.ctx_state.cpu.add(0x8000).cast::<u32>();
+                        let wn_cnt = sr.ctx_state.cpu.add(wn_cnt_off).cast::<u32>();
                         let nv = u32::from_le(core::ptr::read_volatile(wn_cnt)).wrapping_add(2);
                         core::ptr::write_volatile(wn_cnt, nv.to_le());
-                        sr.ctx_state.clean_range_nodsb(0x8000, 64);
+                        sr.ctx_state.clean_range_nodsb(wn_cnt_off, 64);
 
                         let fp = sr.fl_state.cpu.cast::<u64>();
                         let fv = u64::from_le(core::ptr::read_volatile(fp)).wrapping_add(2);
@@ -3653,8 +3680,13 @@ impl PinnedDrop for Queue {
                 sc.stamp_base = self.stamp_slot.current_stamp();
                 if self.fw.is_healthy() && drained {
                     if sc.submitted > 0 {
-                        if self.fw.sksm_release_scheduler_state(sc.ctx_state.cpu, sc.ctx_state.gpu_va) {
-                            /* Re-seed scheduler header & force QueueConfig rebind for the next VM. */
+                        let sched_ok = self.fw.sksm_release_scheduler_state(
+                            sc.ctx_state.cpu,
+                            sc.ctx_state.gpu_va,
+                        );
+                        let fl_ok = sched_ok && self.fw.sksm_release_freelist(sc.fl_gen, sc.fl_slot);
+                        if fl_ok {
+                            /* Re-seed scheduler header & advance fl_gen for the next VM. */
                             // SAFETY: `ctx_state` is 48 KiB coherent DMA memory.
                             unsafe {
                                 let cs = core::slice::from_raw_parts_mut(sc.ctx_state.cpu, 0x4000);
@@ -3665,6 +3697,7 @@ impl PinnedDrop for Queue {
                                 sc.ctx_state.clean_range(0, 0x4000);
                             }
                             shim::dsb_sy();
+                            sc.fl_gen = sc.fl_gen.wrapping_add(1).max(1);
                             sc.needs_reconfig = true;
                             self.fw.return_sksm_comp_graph(sc);
                         } else {
@@ -3731,10 +3764,15 @@ impl PinnedDrop for Queue {
                 let slot_id = sr.slot_id;
                 if self.fw.is_healthy() && drained {
                     if sr.submitted > 0 {
-                        if self.fw.sksm_release_scheduler_state(sr.ctx_state.cpu, sr.ctx_state.gpu_va) {
-                            /* Firmware consumed SchedulerStateRelease and unbound PBState:
+                        let sched_ok = self.fw.sksm_release_scheduler_state(
+                            sr.ctx_state.cpu,
+                            sr.ctx_state.gpu_va,
+                        );
+                        let fl_ok = sched_ok && self.fw.sksm_release_freelist(sr.fl_gen, sr.fl_slot);
+                        if fl_ok {
+                            /* Firmware consumed SchedulerStateRelease & FreeListRelease:
                              * re-seed the scheduler header, arm PB Control.reset=1, and renew
-                             * pb_token so the next VM cleanly rebinds this graph. */
+                             * pb_token & fl_gen so the next VM cleanly rebinds this graph. */
                             let control_off: usize = if sr.is_m5 { 0x300 } else { 0x20000 };
                             // SAFETY: `ctx_state` is 0xc000 B; `pb_graph` covers `control_off + 0x80`.
                             unsafe {
@@ -3757,6 +3795,7 @@ impl PinnedDrop for Queue {
                             }
                             shim::dsb_sy();
                             sr.pb_token = self.fw.next_pb_token();
+                            sr.fl_gen = sr.fl_gen.wrapping_add(1).max(1);
                             sr.needs_reconfig = true;
                             self.fw.return_sksm_render_graph(slot_id, Some(sr));
                         } else {

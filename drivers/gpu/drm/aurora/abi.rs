@@ -28,6 +28,7 @@ pub(crate) const DEVCTL_M5_OPEN_PRI: u32 = 0x15;
 pub(crate) const DEVCTL_HAL200_OPEN_PRI: u32 = 0x16;
 pub(crate) const DEVCTL_CLASSIC_NOP: u32 = 0x19;
 pub(crate) const DEVCTL_SKSM_OPEN_SEC: u32 = 0x2a;
+pub(crate) const DEVCTL_FREELIST_RELEASE: u32 = 0x2e;
 pub(crate) const DEVCTL_IMPORT_GLOBALS: u32 = 0x35;
 
 /* Event record tags */

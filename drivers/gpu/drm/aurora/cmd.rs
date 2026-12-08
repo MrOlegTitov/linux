@@ -2930,7 +2930,7 @@ pub(crate) fn encode_sksm_render_m5(
         | (u64::from(p.depth_base != 0 && ((p.zls_ctrl & (1 << 15)) != 0 || (p.zls_ctrl & (1 << 19)) == 0)) << 18)
         | (u64::from(p.stencil_base != 0 && ((p.zls_ctrl & (1 << 14)) != 0 || (p.zls_ctrl & (1 << 18)) == 0)) << 19);
 
-    let m5_tile_state: u64 = 0x20_0003_717f
+    let m5_tile_state: u64 = 0x20_0003_6011
         | ((d.tiles_x - 1) << 42)
         | ((d.tiles_y - 1) << 52)
         | ((d.utile_config & 0xf000) << 26)
@@ -3146,6 +3146,7 @@ pub(crate) fn encode_sksm_render_m5(
         rw.push(0x16461, a.aux_fb_va);
         rw.push(0x16090, a.aux_fb_va);
         rw.push(0x101e9, 0x1c);
+        rw.push(0x160a8, 0);
         rw.push(0x16068, m5_tile_state);
         rw.push(0x1a0a9, 0);
         rw.push(0x1a0b1, 0);
@@ -3170,6 +3171,7 @@ pub(crate) fn encode_sksm_render_m5(
         rw.push(0x01731, 1);
         rw.push(0x0a741, 0);
         rw.push(0x16020, 1);
+        rw.push(0x160a8, 0x20);
         rw.push(0x16068, 0x4_0000);
         rw.count
     };
@@ -3274,8 +3276,7 @@ pub(crate) fn encode_sksm_render_m5(
     put_u64(fs, 0x048, p.ppp_multisamplectl);
     put_u32(fs, 0x050, 1u32 << d.samples_log2);
     put_u32(fs, 0x054, d.macro_size as u32);
-    put_u64(fs, 0x060, p.isp_merge_upper_x as u64);
-    put_u64(fs, 0x068, p.isp_merge_upper_y as u64);
+    put_u64(fs, 0x068, (p.isp_merge_upper_x as u64) | ((p.isp_merge_upper_y as u64) << 32));
     put_u32(fs, 0x078, (d.tiles_x * d.tiles_y) as u32);
     put_u16(fs, 0x080, (n_f0 - 4) as u16);
     put_u16(fs, 0x082, (n_f0 - 2) as u16);

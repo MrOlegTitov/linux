@@ -492,8 +492,9 @@ mod tests {
                 if reg == 0x160a8 { has_160a8 = true; }
                 if reg == 0x16068 && first_16068 == 0 { first_16068 = val; }
             }
-            assert!(!has_160a8);
-            assert_eq!(first_16068 & 0xffff_ffff, 0x0003_717f);
+            assert!(has_160a8);
+            assert_eq!(n_fs, 92);
+            assert_eq!(first_16068 & 0xffff_ffff, 0x0003_6011);
             /* Stencil clear base | 0x300 in fs + 0x1fa8 */
             let zs = u64::from_le_bytes([
                 fs[0x1fa8], fs[0x1fa9], fs[0x1faa], fs[0x1fab],
