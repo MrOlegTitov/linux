@@ -91,7 +91,7 @@ struct ClassicRenderPassSlot {
     _heap_meta_bo: ARef<AuroraBo>,
     _aux_bo: ARef<AuroraBo>,
     _scene_list_bo: ARef<AuroraBo>,
-    _tpc_bo: ARef<AuroraBo>,
+    tpc_bo: ARef<AuroraBo>,
     _tilemap_bo: ARef<AuroraBo>,
     pre0_pages: KVec<u64>,
     pre1_pages: KVec<u64>,
@@ -115,10 +115,12 @@ struct ClassicRenderPassSlot {
 
 pub(crate) struct ClassicRenderPool {
     fw: Arc<Firmware>,
+    is_g15_abi: bool,
+    uma_slot: u32,
     _pb_heap_bo: ARef<AuroraBo>,
     _uma_pool_bo: ARef<AuroraBo>,
-    _uma_state_bo: ARef<AuroraBo>,
-    _uma_list_bo: ARef<AuroraBo>,
+    uma_state_bo: ARef<AuroraBo>,
+    uma_list_bo: ARef<AuroraBo>,
     pb_heap_pages: KVec<u64>,
     uma_pool_pages: KVec<u64>,
     uma_state_pages: KVec<u64>,
@@ -127,9 +129,9 @@ pub(crate) struct ClassicRenderPool {
     uma_desc_fw: FwObj,
     uma_submitted_fw: FwObj,
     pb_pages_fw: FwObj,
-    _pb_blocks_fw: FwObj,
-    _pb_ring_fw: FwObj,
-    _pb_counter_fw: FwObj,
+    pb_blocks_fw: FwObj,
+    pb_ring_fw: FwObj,
+    pb_counter_fw: FwObj,
     pb_mgr_fw: FwObj,
     parameter_id: u32,
     uma_submitted: AtomicU64,
@@ -153,9 +155,10 @@ pub(crate) struct ClassicComputePoolRefs {
 }
 
 pub(crate) struct ClassicComputePool {
+    fw: Arc<Firmware>,
     _pool_bo: ARef<AuroraBo>,
-    _pool_state_bo: ARef<AuroraBo>,
-    _page_list_bo: ARef<AuroraBo>,
+    pool_state_bo: ARef<AuroraBo>,
+    page_list_bo: ARef<AuroraBo>,
     _preempt_bo: ARef<AuroraBo>,
     _context_store_bo: ARef<AuroraBo>,
     pool_pages: KVec<u64>,
@@ -169,6 +172,7 @@ pub(crate) struct ClassicComputePool {
     its_fw: FwObj,
     uma_slot: u32,
     submitted: AtomicU64,
+    last_reset_gen: AtomicU64,
 }
 
 pub(crate) struct VmMapping {
@@ -695,9 +699,10 @@ impl Vm {
 
         Ok(KBox::new(
             ClassicComputePool {
+                fw: fw.clone(),
                 _pool_bo: pool_bo,
-                _pool_state_bo: pool_state_bo,
-                _page_list_bo: page_list_bo,
+                pool_state_bo,
+                page_list_bo,
                 _preempt_bo: preempt_bo,
                 _context_store_bo: context_store_bo,
                 pool_pages,
@@ -711,9 +716,61 @@ impl Vm {
                 its_fw,
                 uma_slot,
                 submitted: AtomicU64::new(0),
+                last_reset_gen: AtomicU64::new(fw.reset_generation()),
             },
             GFP_KERNEL,
         )?)
+    }
+
+    /// Re-seed Classic 27.2 compute UMA freelist, page list, aux, and descriptor after GPU recovery.
+    fn reinit_classic_compute_pool(p: &ClassicComputePool) {
+        if let Ok(st_map) = p.pool_state_bo.owned_vmap::<0>() {
+            // SAFETY: `st_map.addr` covers `COMPUTE_STATE_BYTES`.
+            let st = unsafe {
+                core::slice::from_raw_parts_mut(st_map.addr.cast::<u8>(), COMPUTE_STATE_BYTES)
+            };
+            st.fill(0);
+            for i in 0..8192usize {
+                put_u64(st, i * 8, C_POOL_GVA + (i as u64) * 0x1000);
+            }
+            shim::clean_range(st.as_mut_ptr(), COMPUTE_STATE_BYTES);
+        }
+        if let Ok(pl_map) = p.page_list_bo.owned_vmap::<0>() {
+            // SAFETY: `pl_map.addr` covers `COMPUTE_LIST_BYTES`.
+            let pl = unsafe {
+                core::slice::from_raw_parts_mut(pl_map.addr.cast::<u8>(), COMPUTE_LIST_BYTES)
+            };
+            pl.fill(0);
+            for i in 0..16usize {
+                put_u64(pl, i * 64, (1u64 << 61) | (C_POOL_GVA + (i as u64) * 0x20_0000));
+            }
+            shim::clean_range(pl.as_mut_ptr(), COMPUTE_LIST_BYTES);
+        }
+        // SAFETY: `descriptor_fw`, `aux_fw`, and `its_fw` are valid coherent DMA pages.
+        unsafe {
+            core::ptr::write_bytes(p.aux_fw.cpu, 0, COMPUTE_AUX_BYTES);
+            core::ptr::write_bytes(p.its_fw.cpu, 0, PAGE_SIZE);
+            let d = core::slice::from_raw_parts_mut(p.descriptor_fw.cpu, 0xa0);
+            d.fill(0);
+            put_u64(d, 0x00, p.descriptor_fw.gpu_va);
+            put_u32(d, 0x08, p.uma_slot);
+            put_u32(d, 0x10, 2);
+            put_u64(d, 0x14, C_STATE_GVA);
+            put_u32(d, 0x1c, 16384);
+            put_u32(d, 0x24, 8192);
+            put_u32(d, 0x2c, 8192);
+            put_u64(d, 0x30, C_LIST_GVA);
+            put_u32(d, 0x40, 4);
+            put_u32(d, 0x48, 128);
+            put_u64(d, 0x4c, p.counter_fw.gpu_va);
+            put_u32(d, 0x5c, 1); /* COMPUTE_EXCLUSION */
+            put_u32(d, 0x84, 1);
+            put_u32(d, 0x94, 2);
+        }
+        p.descriptor_fw.clean_range(0, 0x100);
+        p.aux_fw.clean_all();
+        p.its_fw.clean_all();
+        shim::dsb_sy();
     }
 
     /// Lazily create (once per device) and map (once per VM) the device-lifetime
@@ -729,6 +786,10 @@ impl Vm {
             *guard = Some(Self::create_classic_compute_pool(ddev, fw)?);
         }
         let p = guard.as_ref().ok_or(ENOMEM)?;
+        let cur_rgen = p.fw.reset_generation();
+        if p.last_reset_gen.swap(cur_rgen, Ordering::AcqRel) != cur_rgen {
+            Self::reinit_classic_compute_pool(p);
+        }
         if !self.classic_compute_mapped.load(Ordering::Acquire) {
             {
                 let mut g = self.inner.lock();
@@ -883,14 +944,121 @@ impl Vm {
         guard.as_ref().and_then(|st| st.stamp_slot.latest_pending())
     }
 
+    /// Re-seed all Classic 27.2 Render UMA & PB metadata and pass TPC buffers after GPU recovery,
+    /// keeping `uma_submitted` strictly monotonic while preparing a fresh `InitBM`.
+    fn reinit_classic_render_pool(rp: &ClassicRenderPool) {
+        if let Ok(st_map) = rp.uma_state_bo.owned_vmap::<0>() {
+            // SAFETY: `st_map.addr` covers `COMPUTE_STATE_BYTES`.
+            let st = unsafe {
+                core::slice::from_raw_parts_mut(st_map.addr.cast::<u8>(), COMPUTE_STATE_BYTES)
+            };
+            st.fill(0);
+            for i in 0..8192usize {
+                put_u64(st, i * 8, R_POOL_GVA + (i as u64) * 0x1000);
+            }
+            shim::clean_range(st.as_mut_ptr(), COMPUTE_STATE_BYTES);
+        }
+        if let Ok(pl_map) = rp.uma_list_bo.owned_vmap::<0>() {
+            // SAFETY: `pl_map.addr` covers `COMPUTE_LIST_BYTES`.
+            let pl = unsafe {
+                core::slice::from_raw_parts_mut(pl_map.addr.cast::<u8>(), COMPUTE_LIST_BYTES)
+            };
+            pl.fill(0);
+            for i in 0..16usize {
+                put_u64(pl, i * 64, (1u64 << 61) | (R_POOL_GVA + (i as u64) * 0x20_0000));
+            }
+            shim::clean_range(pl.as_mut_ptr(), COMPUTE_LIST_BYTES);
+        }
+        let pb_compact = PB_HEAP_GVA - 0x10_0000_0000;
+        // SAFETY: `uma_aux_fw`, `uma_desc_fw`, `pb_pages_fw`, `pb_blocks_fw`, `pb_ring_fw`,
+        // `pb_counter_fw`, and `pb_mgr_fw` are valid device-lifetime DMA objects.
+        unsafe {
+            core::ptr::write_bytes(rp.uma_aux_fw.cpu, 0, PAGE_SIZE);
+            let d = core::slice::from_raw_parts_mut(rp.uma_desc_fw.cpu, 0xa0);
+            d.fill(0);
+            put_u64(d, 0x00, rp.uma_desc_fw.gpu_va);
+            put_u32(d, 0x08, rp.uma_slot);
+            put_u32(d, 0x10, 2);
+            put_u64(d, 0x14, R_STATE_GVA);
+            put_u32(d, 0x1c, 16384);
+            put_u32(d, 0x24, 8192);
+            put_u32(d, 0x2c, 8192);
+            put_u64(d, 0x30, R_LIST_GVA);
+            put_u32(d, 0x40, 4);
+            put_u32(d, 0x48, 128);
+            put_u64(d, 0x4c, rp.uma_submitted_fw.gpu_va);
+            put_u32(d, 0x84, 1);
+            put_u32(d, 0x94, 2);
+
+            let pp = core::slice::from_raw_parts_mut(rp.pb_pages_fw.cpu, 0x8000);
+            pp.fill(0);
+            for i in 0..(PB_HEAP_BLOCKS * 4) {
+                let rec = ((pb_compact + (i as u64) * 0x8000) / 0x8000) as u32;
+                put_u32(pp, (i as usize) * 4, rec);
+            }
+            let bb = core::slice::from_raw_parts_mut(rp.pb_blocks_fw.cpu, 0x8000);
+            bb.fill(0);
+            for b in 0..PB_HEAP_BLOCKS {
+                let rec = (pb_compact + (b as u64) * 0x20000) / 0x8000;
+                put_u64(bb, (b as usize) * 8, rec);
+            }
+            let rr = core::slice::from_raw_parts_mut(rp.pb_ring_fw.cpu, 0x40);
+            rr.fill(0);
+            put_u32(rr, 0, PB_HEAP_BLOCKS);
+            put_u32(rr, 4, PB_HEAP_BLOCKS);
+            let cc = core::slice::from_raw_parts_mut(rp.pb_counter_fw.cpu, 0x40);
+            cc.fill(0);
+            put_u64(cc, 0, 1);
+            let mm = core::slice::from_raw_parts_mut(rp.pb_mgr_fw.cpu, 0xc0);
+            crate::cmd::encode_classic_pb_manager(
+                mm,
+                rp.is_g15_abi,
+                rp.parameter_id,
+                rp.pb_pages_fw.gpu_va,
+                R_PB_PAGES_GVA,
+                rp.pb_blocks_fw.gpu_va,
+                rp.pb_ring_fw.gpu_va,
+                rp.pb_counter_fw.gpu_va,
+                PB_HEAP_BLOCKS,
+            );
+        }
+        rp.uma_aux_fw.clean_all();
+        rp.uma_desc_fw.clean_all();
+        rp.pb_pages_fw.clean_all();
+        rp.pb_blocks_fw.clean_all();
+        rp.pb_ring_fw.clean_all();
+        rp.pb_counter_fw.clean_all();
+        rp.pb_mgr_fw.clean_all();
+        for sl in rp.slots.iter() {
+            if let Ok(tmap) = sl.tpc_bo.owned_vmap::<0>() {
+                // SAFETY: `tmap.addr` covers `CLASSIC_TPC_BYTES`.
+                unsafe {
+                    core::ptr::write_bytes(tmap.addr.cast::<u8>(), 0, CLASSIC_TPC_BYTES);
+                }
+                shim::clean_range(tmap.addr.cast::<u8>(), CLASSIC_TPC_BYTES);
+            }
+            // SAFETY: `scene_user_fw` (0x10000) and `scene_fw` (0x4000) are valid DMA pages.
+            unsafe {
+                core::ptr::write_bytes(sl.scene_user_fw.cpu, 0, 0x10000);
+                core::ptr::write_bytes(sl.scene_fw.cpu, 0, 0x4000);
+            }
+            sl.scene_user_fw.clean_all();
+            sl.scene_fw.clean_all();
+        }
+        shim::dsb_sy();
+    }
+
     /// Advance this pair's device-lifetime Classic 27.2 Render UMA counter and select the next pass slot.
     /// Caller holds `self.classic_render_pipe` so `uma_submitted`, `init_buffer`, and ring order stay atomic.
     #[inline]
     pub(crate) fn classic_render_acquire(rp: &ClassicRenderPool) -> ClassicRenderAcquire {
-        let prev = rp.uma_submitted.fetch_add(2, Ordering::Relaxed);
-        let sub = prev + 2;
         let cur_rgen = rp.fw.reset_generation();
         let prev_rgen = rp.last_reset_gen.swap(cur_rgen, Ordering::AcqRel);
+        if cur_rgen != prev_rgen {
+            Self::reinit_classic_render_pool(rp);
+        }
+        let prev = rp.uma_submitted.fetch_add(2, Ordering::Relaxed);
+        let sub = prev + 2;
         // SAFETY: `uma_submitted_fw.cpu` is a 16 KiB coherent DMA page, serialized by `classic_render_pipe`.
         unsafe {
             core::ptr::write_volatile(rp.uma_submitted_fw.cpu.cast::<u64>(), sub.to_le());
@@ -1093,7 +1261,7 @@ impl Vm {
                     _heap_meta_bo: heap_meta_bo,
                     _aux_bo: aux_bo,
                     _scene_list_bo: scene_list_bo,
-                    _tpc_bo: tpc_bo,
+                    tpc_bo,
                     _tilemap_bo: tilemap_bo,
                     pre0_pages,
                     pre1_pages,
@@ -1123,10 +1291,12 @@ impl Vm {
         Ok(KBox::new(
             ClassicRenderPool {
                 fw: fw.clone(),
+                is_g15_abi,
+                uma_slot,
                 _pb_heap_bo: pb_heap_bo,
                 _uma_pool_bo: uma_pool_bo,
-                _uma_state_bo: uma_state_bo,
-                _uma_list_bo: uma_list_bo,
+                uma_state_bo,
+                uma_list_bo,
                 pb_heap_pages,
                 uma_pool_pages,
                 uma_state_pages,
@@ -1135,9 +1305,9 @@ impl Vm {
                 uma_desc_fw,
                 uma_submitted_fw,
                 pb_pages_fw,
-                _pb_blocks_fw: pb_blocks_fw,
-                _pb_ring_fw: pb_ring_fw,
-                _pb_counter_fw: pb_counter_fw,
+                pb_blocks_fw,
+                pb_ring_fw,
+                pb_counter_fw,
                 pb_mgr_fw,
                 parameter_id: param_id,
                 uma_submitted: AtomicU64::new(0),

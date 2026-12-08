@@ -130,7 +130,6 @@ struct TvbGrowQueue {
 
 struct SksmRenderGraphPool {
     in_use: u16,
-    next_hint: u32,
     graphs: [Option<KBox<crate::queue::SksmRenderGraph>>; 16],
 }
 
@@ -770,7 +769,6 @@ impl Firmware {
                 sksm_comp_graphs <- new_mutex!([const { None }; 32]),
                 sksm_render_graphs <- new_mutex!(SksmRenderGraphPool {
                     in_use: 0,
-                    next_hint: 0,
                     graphs: [const { None }; 16],
                 }),
                 quarantined_sksm_comp <- new_mutex!(KVec::new()),
@@ -3038,11 +3036,126 @@ impl Firmware {
         }
     }
 
+    /// Synchronously release a drained SKSM logical scheduler state on Primary DevCtl
+    /// (`0x14` on G17P HAL200, `0x13` on M5 HAL300) so firmware unbinds its PBState and
+    /// scheduler slot before a recycled graph is rebound to another VM.
+    pub(crate) fn sksm_release_scheduler_state(&self, sched_cpu: *mut u8, sched_va: u64) -> bool {
+        if !self.is_healthy() || sched_cpu.is_null() || sched_va == 0 {
+            return false;
+        }
+        let rtk = self.rtk_pri.load(Ordering::Acquire) as *mut bindings::apple_rtkit;
+        let pol_cpu = self.sksm_policy_cpu.load(Ordering::Acquire) as usize as *mut u8;
+        if rtk.is_null() {
+            return false;
+        }
+        let (ctrl_st, ring) = {
+            let store = self.init_store.lock();
+            match store.as_ref() {
+                Some(owned) => (owned.data.pri_ctrl_state, owned.data.pri_devctl_ring),
+                None => return false,
+            }
+        };
+        if ctrl_st.is_null() || ring.is_null() {
+            return false;
+        }
+
+        /* Read firmware-populated scheduler identity bytes at [0x00, 0x01, 0x04, 0x26]
+         * and pack them in wire record order [byte(0x26), byte(0x00), byte(0x01), byte(0x04)]. */
+        shim::flush_inval_range(sched_cpu, 64);
+        // SAFETY: `sched_cpu` covers at least 0x4000 bytes of coherent DMA memory.
+        let id = unsafe {
+            [
+                core::ptr::read_volatile(sched_cpu.add(0x26)),
+                core::ptr::read_volatile(sched_cpu.add(0x00)),
+                core::ptr::read_volatile(sched_cpu.add(0x01)),
+                core::ptr::read_volatile(sched_cpu.add(0x04)),
+            ]
+        };
+        let is_m5 = self.spec.is_m5_family();
+        let opcode = if is_m5 {
+            abi::DEVCTL_M5_SCHED_RELEASE
+        } else {
+            abi::DEVCTL_G17P_SCHED_RELEASE
+        };
+
+        let next = {
+            let mut tx = self.sksm_tx.lock();
+            let prod = tx.devctl_prod & 0xff;
+            // SAFETY: `ring` has 256 0x40-byte `FwDevctlRec` slots.
+            unsafe {
+                let rec = ring.add(prod as usize).cast::<u8>();
+                let slice =
+                    core::slice::from_raw_parts_mut(rec, core::mem::size_of::<FwDevctlRec>());
+                slice.fill(0);
+                put_u32(slice, 0x00, opcode);
+                put_u32(slice, 0x04, 0);
+                slice[0x08..0x0c].copy_from_slice(&id);
+                put_u64(slice, 0x0c, sched_va);
+                shim::clean_range(rec, core::mem::size_of::<FwDevctlRec>());
+
+                /* G17P `SchedulerStateRelease` (0x14) counts toward `POWER_ASSERT_TALLY`;
+                 * M5 `M5SchedulerStateRelease` (0x13) does not. */
+                if !is_m5 && !pol_cpu.is_null() {
+                    let tally_off: usize = 0x0e51;
+                    let p = pol_cpu.add(tally_off);
+                    let mut raw = [0u8; 4];
+                    core::ptr::copy_nonoverlapping(p, raw.as_mut_ptr(), 4);
+                    let nv = u32::from_le_bytes(raw).wrapping_add(1).to_le_bytes();
+                    core::ptr::copy_nonoverlapping(nv.as_ptr(), p, 4);
+                    shim::clean_range(pol_cpu.add(tally_off & !63), 128);
+                }
+                shim::dsb_sy();
+
+                let n = (prod + 1) & 0xff;
+                tx.devctl_prod = n;
+                core::ptr::write_volatile(&raw mut (*ctrl_st).producer, n.to_le());
+                shim::clean_range(ctrl_st.cast::<u8>(), core::mem::size_of::<FwRingState>());
+                shim::dsb_sy();
+                n
+            }
+        };
+
+        // SAFETY: `rtk` is live.
+        if unsafe {
+            bindings::apple_rtkit_send_message(
+                rtk,
+                regs::EP_DOORBELL,
+                CLASSIC_DEVCTL_DB,
+                core::ptr::null_mut(),
+                false,
+            )
+        } != 0
+        {
+            return false;
+        }
+
+        for _ in 0..4000 {
+            if !self.is_healthy() {
+                return false;
+            }
+            shim::flush_inval_range(ctrl_st.cast::<u8>(), core::mem::size_of::<FwRingState>());
+            // SAFETY: `ctrl_st` is a valid device-lifetime `FwRingState`.
+            let cons = unsafe {
+                u32::from_le(core::ptr::read_volatile(&raw const (*ctrl_st).consumer))
+            };
+            if cons == next {
+                return true;
+            }
+            fsleep(Delta::from_micros(50));
+        }
+        false
+    }
+
     /// Allocate a fresh monotonic PB token so recycled SKSM render graphs never repeat
     /// an old `(context_id, pb_token)` identity across VM switches.
     #[inline]
     pub(crate) fn next_pb_token(&self) -> u64 {
         self.sksm_pb_token.fetch_add(1, Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn is_classic_recovering(&self) -> bool {
+        self.classic_recovery_active.load(Ordering::Acquire)
     }
 
     /// Execute the Classic 27.2 (`26B123`) fault/halt recovery handshake on
@@ -3088,11 +3201,54 @@ impl Firmware {
                 shim::flush_inval_range(gen_ptr.cast::<u8>(), 64);
                 // SAFETY: `gen_ptr` is within live `priv_cluster`.
                 let fw_gen = u64::from_le(unsafe { core::ptr::read_volatile(gen_ptr) });
-
-                /* Mark only in-flight Classic slots faulted and abort pending fences so callers wake promptly. */
                 let finfo = self.classic_last_fault_info.load(Ordering::Acquire);
                 let faddr = self.classic_last_fault_addr.load(Ordering::Acquire);
-                let rgen = self.reset_generation();
+
+                /* Step 2: Complete the full firmware halt/cleanup/resume handshake
+                 * (`phase 2 -> wait phase 3 -> phase 0`) BEFORE waking callers by
+                 * aborting fences, so no worker can drop VMs, return pipes, or submit
+                 * new work while firmware is still mid-recovery. */
+                write_phase(2);
+                let mut ack_ms = 0u32;
+                let mut cur = read_phase();
+                while cur != 3 && ack_ms < 500 && self.healthy.load(Ordering::Acquire) {
+                    fsleep(Delta::from_millis(1));
+                    ack_ms += 1;
+                    cur = read_phase();
+                }
+
+                let rgen = if cur == 3 {
+                    /* Step 3: Resume firmware (`phase = 0`) and publish new reset generation. */
+                    write_phase(0);
+                    let r = self.reset_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                    if !self.raw_dev.is_null() {
+                        // SAFETY: `raw_dev` is live for `Firmware` lifetime.
+                        let dev: &kernel::device::Device =
+                            unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+                        dev_warn!(
+                            dev,
+                            "Classic 27.2 GPU recovery gen={} (reset={}) resumed\n",
+                            fw_gen,
+                            r,
+                        );
+                    }
+                    r
+                } else {
+                    if !self.raw_dev.is_null() {
+                        // SAFETY: `raw_dev` is live for `Firmware` lifetime.
+                        let dev: &kernel::device::Device =
+                            unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+                        dev_err!(
+                            dev,
+                            "Classic 27.2 GPU recovery timed out waiting for phase 3 (phase={})\n",
+                            cur,
+                        );
+                    }
+                    self.reset_generation()
+                };
+
+                /* Step 4: Now that firmware has resumed (and `reset_gen` is updated so
+                 * subsequent acquires re-seed UMA/PB pools), fault & abort in-flight slots. */
                 let mut active: KVec<Arc<StampSlot>> = KVec::new();
                 {
                     let slots = self.slots.lock();
@@ -3111,42 +3267,6 @@ impl Firmware {
                         rgen,
                     );
                     slot.abort_all(EIO);
-                }
-
-                /* Step 2: Acknowledge halt (`phase = 2`) and wait for firmware cleanup (`phase == 3`). */
-                write_phase(2);
-                let mut ack_ms = 0u32;
-                let mut cur = read_phase();
-                while cur != 3 && ack_ms < 500 && self.healthy.load(Ordering::Acquire) {
-                    fsleep(Delta::from_millis(1));
-                    ack_ms += 1;
-                    cur = read_phase();
-                }
-
-                if cur == 3 {
-                    /* Step 3: Resume firmware (`phase = 0`). */
-                    write_phase(0);
-                    let rgen = self.reset_gen.fetch_add(1, Ordering::AcqRel) + 1;
-                    if !self.raw_dev.is_null() {
-                        // SAFETY: `raw_dev` is live for `Firmware` lifetime.
-                        let dev: &kernel::device::Device =
-                            unsafe { kernel::device::Device::from_raw(self.raw_dev) };
-                        dev_warn!(
-                            dev,
-                            "Classic 27.2 GPU recovery gen={} (reset={}) resumed\n",
-                            fw_gen,
-                            rgen,
-                        );
-                    }
-                } else if !self.raw_dev.is_null() {
-                    // SAFETY: `raw_dev` is live for `Firmware` lifetime.
-                    let dev: &kernel::device::Device =
-                        unsafe { kernel::device::Device::from_raw(self.raw_dev) };
-                    dev_err!(
-                        dev,
-                        "Classic 27.2 GPU recovery timed out waiting for phase 3 (phase={})\n",
-                        cur,
-                    );
                 }
             }
         }
@@ -3381,17 +3501,15 @@ impl Firmware {
         }
     }
 
-    /// Reserve a device-lifetime SKSM Render graph pool slot (0..16), returning any warm graph.
+    /// Reserve the lowest free device-lifetime SKSM Render graph pool slot (0..16),
+    /// returning any warm graph to maximize reuse and bound memory footprint.
     pub(crate) fn checkout_sksm_render_slot(
         &self,
     ) -> Result<(u32, Option<KBox<crate::queue::SksmRenderGraph>>)> {
         let mut pool = self.sksm_render_graphs.lock();
-        let start = pool.next_hint % 16;
-        for step in 0..16u32 {
-            let id = (start + step) % 16;
+        for id in 0..16u32 {
             if (pool.in_use & (1u16 << id)) == 0 {
                 pool.in_use |= 1u16 << id;
-                pool.next_hint = (id + 1) % 16;
                 let existing = pool.graphs[id as usize].take();
                 return Ok((id, existing));
             }

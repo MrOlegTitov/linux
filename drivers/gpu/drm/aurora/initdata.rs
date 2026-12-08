@@ -529,10 +529,22 @@ const fn m5_hw_reloc(off: usize) -> usize {
         off + 0x118
     } else if off < 0xebc {
         off + 0x120
-    } else if off < 0x25b4 {
+    } else if off < 0xf5c {
         off + 0x11c
-    } else {
+    } else if off < 0xf60 {
+        off + 0x124
+    } else if off < 0xf98 {
+        off + 0x11c
+    } else if off < 0xfac {
         off + 0x120
+    } else if off < 0x25f8 {
+        off + 0x11c
+    } else if off < 0x26b4 {
+        off + 0x120
+    } else if off < 0x26f0 {
+        off + 0x128
+    } else {
+        off + 0x12c
     };
     if base >= 0x267c { base + 8 } else { base }
 }
@@ -619,10 +631,10 @@ fn populate_m5_hwdata(
     put_u32(hw, 0x10e0, n_states);
     put_u32(hw, 0x2660, 0);
     put_u32(hw, 0x268c, enabled_cores); /* M5_HW_ENABLED_CORES */
-    put_u32(hw, 0x26b0, 0x0020_0000); /* min parameter buffer (post-insert offset) */
+    put_u32(hw, 0x26b0 + 8, 0x0020_0000); /* min parameter buffer (post-insert offset) */
     put_u32(hw, 0x271c, 2000); /* pause timeout us (0x2714 + 8) */
-    put_u32(hw, 0x2728, 0);
-    put_u32(hw, 0x272c, 1); /* post-insert offset */
+    put_u32(hw, 0x2728 + 8, 0);
+    put_u32(hw, 0x272c + 8, 1); /* post-insert offset */
     put_u32(hw, 0x283a + 8, 1);
     put_u32(hw, 0x283e + 8, 1);
 

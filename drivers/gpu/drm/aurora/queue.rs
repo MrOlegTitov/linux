@@ -602,9 +602,7 @@ impl SksmRenderGraph {
         if self.mapped_asid != vm.asid {
             self.needs_reconfig = true;
             self.mapped_asid = vm.asid;
-            if self.is_m5 {
-                self.pb_token = self.fw.next_pb_token();
-            }
+            self.pb_token = self.fw.next_pb_token();
         }
         self.aux_fb_dirty = [true; SKSM_RENDER_SLOTS];
         self.mapped_vm_id = vm.id;
@@ -1647,6 +1645,14 @@ impl Queue {
         let is_g15_abi = self.spec.is_classic_g15();
 
         for cmd in cmds.iter() {
+            if self.spec.is_classic() && self.fw.is_classic_recovering() {
+                for _ in 0..600 {
+                    if !self.fw.is_classic_recovering() || !self.fw.is_healthy() {
+                        break;
+                    }
+                    fsleep(Delta::from_millis(1));
+                }
+            }
             if !self.fw.is_healthy() {
                 self.stamp_slot.abort_all(EIO);
                 self.render_stamp_slot.abort_all(EIO);
@@ -3384,7 +3390,42 @@ impl PinnedDrop for Queue {
                 sr.stamp_base = self.render_stamp_slot.current_stamp();
                 let slot_id = sr.slot_id;
                 if self.fw.is_healthy() && drained {
-                    self.fw.return_sksm_render_graph(slot_id, Some(sr));
+                    if sr.submitted > 0 {
+                        if self.fw.sksm_release_scheduler_state(sr.ctx_state.cpu, sr.ctx_state.gpu_va) {
+                            /* Firmware consumed SchedulerStateRelease and unbound PBState:
+                             * re-seed the scheduler header, arm PB Control.reset=1, and renew
+                             * pb_token so the next VM cleanly rebinds this graph. */
+                            let control_off: usize = if sr.is_m5 { 0x300 } else { 0x20000 };
+                            // SAFETY: `ctx_state` is 0xc000 B; `pb_graph` covers `control_off + 0x80`.
+                            unsafe {
+                                let cs = core::slice::from_raw_parts_mut(sr.ctx_state.cpu, 0x4000);
+                                cs.fill(0);
+                                put_u64(cs, 0x0000, 0x0000_0100_0000_ffff);
+                                put_u64(cs, 0x0020, 0x0002_0000_0000_0000);
+                                put_u64(cs, 0x0030, 0x0000_0000_ff00_0000);
+                                sr.ctx_state.clean_range(0, 0x4000);
+
+                                let ctrl = core::slice::from_raw_parts_mut(
+                                    sr.pb_graph.cpu.add(control_off),
+                                    0x80,
+                                );
+                                ctrl.fill(0);
+                                put_u32(ctrl, 0x00, sr.tvb_blocks as u32);
+                                put_u32(ctrl, 0x04, sr.tvb_blocks as u32);
+                                put_u32(ctrl, 0x60, 1); /* reset = 1 */
+                                sr.pb_graph.clean_range(control_off, 0x80);
+                            }
+                            shim::dsb_sy();
+                            sr.pb_token = self.fw.next_pb_token();
+                            sr.needs_reconfig = true;
+                            self.fw.return_sksm_render_graph(slot_id, Some(sr));
+                        } else {
+                            /* Release timed out: never rebind a graph whose PBState may still be bound. */
+                            self.fw.quarantine_sksm_render_graph(slot_id, sr);
+                        }
+                    } else {
+                        self.fw.return_sksm_render_graph(slot_id, Some(sr));
+                    }
                 } else if self.fw.is_healthy() {
                     /* Never return an undrained SKSM render graph to the reusable pool:
                      * its firmware `pb_slot` may still be bound to the old VM. */
