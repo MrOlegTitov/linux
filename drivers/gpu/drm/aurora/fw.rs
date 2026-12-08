@@ -679,7 +679,7 @@ pub(crate) struct Firmware {
     sksm_tvb_work: AtomicU64,
     sksm_pb_token: AtomicU64,
     sksm_pblock_cpu: [AtomicU64; MAX_QIDS as usize],
-    last_m5_render_diag: [AtomicU64; 8],
+    last_m5_render_diag: [AtomicU64; 10],
 
     #[pin]
     init_store: Mutex<Option<OwnedInitData>>,
@@ -817,7 +817,7 @@ impl Firmware {
                 sksm_tvb_work: AtomicU64::new(0),
                 sksm_pb_token: AtomicU64::new(1),
                 sksm_pblock_cpu: [const { AtomicU64::new(0) }; MAX_QIDS as usize],
-                last_m5_render_diag: [const { AtomicU64::new(0) }; 8],
+                last_m5_render_diag: [const { AtomicU64::new(0) }; 10],
                 init_store <- new_mutex!(None),
                 classic_boot_graph <- new_mutex!(None),
                 classic_comp_pool <- new_mutex!(None),
@@ -1884,6 +1884,8 @@ impl Firmware {
                     }
                     let w = self.sksm_tvb_work.load(Ordering::Acquire) as usize as *mut shim::WorkCtx;
                     let _ = shim::work_queue(w);
+                } else if !self.spec.is_classic() && tag == abi::EVENT_TAG_CTX_KILLED {
+                    /* ContextKill (0x29) acknowledgement from firmware — consume quietly. */
                 } else {
                     let w0 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[0]));
                     let w1 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[1]));
@@ -3346,6 +3348,94 @@ impl Firmware {
         false
     }
 
+    /// Ask firmware to stop an undrained SKSM context (`ContextKill = 0x29`) on teardown
+    /// so abandoned hung queues do not accumulate live scheduler state on RTKit.
+    pub(crate) fn sksm_context_kill(&self, sched_va: u64, cookie: u64) -> bool {
+        if !self.is_healthy() || sched_va == 0 || cookie == 0 {
+            return false;
+        }
+        let rtk = self.rtk_pri.load(Ordering::Acquire) as *mut bindings::apple_rtkit;
+        let pol_cpu = self.sksm_policy_cpu.load(Ordering::Acquire) as usize as *mut u8;
+        if rtk.is_null() {
+            return false;
+        }
+        let (ctrl_st, ring) = {
+            let store = self.init_store.lock();
+            match store.as_ref() {
+                Some(owned) => (owned.data.pri_ctrl_state, owned.data.pri_devctl_ring),
+                None => return false,
+            }
+        };
+        if ctrl_st.is_null() || ring.is_null() {
+            return false;
+        }
+
+        let next = {
+            let mut tx = self.sksm_tx.lock();
+            let prod = tx.devctl_prod & 0xff;
+            // SAFETY: `ring` has 256 0x40-byte `FwDevctlRec` slots.
+            unsafe {
+                let rec = ring.add(prod as usize).cast::<u8>();
+                let slice =
+                    core::slice::from_raw_parts_mut(rec, core::mem::size_of::<FwDevctlRec>());
+                slice.fill(0);
+                put_u32(slice, 0x00, abi::DEVCTL_CONTEXT_KILL);
+                put_u64(slice, 0x04, sched_va);
+                put_u64(slice, 0x0c, cookie);
+                shim::clean_range(rec, core::mem::size_of::<FwDevctlRec>());
+
+                /* `ContextKill` (0x29) asserts GPU power and increments `POWER_ASSERT_TALLY`. */
+                if !pol_cpu.is_null() {
+                    let tally_off: usize = if self.spec.is_m5_family() { 0x1c99 } else { 0x0e51 };
+                    let p = pol_cpu.add(tally_off);
+                    let mut raw = [0u8; 4];
+                    core::ptr::copy_nonoverlapping(p, raw.as_mut_ptr(), 4);
+                    let nv = u32::from_le_bytes(raw).wrapping_add(1).to_le_bytes();
+                    core::ptr::copy_nonoverlapping(nv.as_ptr(), p, 4);
+                    shim::clean_range(pol_cpu.add(tally_off & !63), 128);
+                }
+                shim::dsb_sy();
+
+                let n = (prod + 1) & 0xff;
+                tx.devctl_prod = n;
+                core::ptr::write_volatile(&raw mut (*ctrl_st).producer, n.to_le());
+                shim::clean_range(ctrl_st.cast::<u8>(), core::mem::size_of::<FwRingState>());
+                shim::dsb_sy();
+                n
+            }
+        };
+
+        // SAFETY: `rtk` is live.
+        if unsafe {
+            bindings::apple_rtkit_send_message(
+                rtk,
+                regs::EP_DOORBELL,
+                CLASSIC_DEVCTL_DB,
+                core::ptr::null_mut(),
+                false,
+            )
+        } != 0
+        {
+            return false;
+        }
+
+        for _ in 0..4000 {
+            if !self.is_healthy() {
+                return false;
+            }
+            shim::flush_inval_range(ctrl_st.cast::<u8>(), core::mem::size_of::<FwRingState>());
+            // SAFETY: `ctrl_st` is a valid device-lifetime `FwRingState`.
+            let cons = unsafe {
+                u32::from_le(core::ptr::read_volatile(&raw const (*ctrl_st).consumer))
+            };
+            if cons == next {
+                return true;
+            }
+            fsleep(Delta::from_micros(50));
+        }
+        false
+    }
+
     /// Allocate a fresh monotonic PB token so recycled SKSM render graphs never repeat
     /// an old `(context_id, pb_token)` identity across VM switches.
     #[inline]
@@ -3590,6 +3680,14 @@ impl Firmware {
         self.last_m5_render_diag[5].store(p.isp_scissor_base, Ordering::Relaxed);
         self.last_m5_render_diag[6].store(p.isp_dbias_base, Ordering::Relaxed);
         self.last_m5_render_diag[7].store(p.zls_ctrl, Ordering::Relaxed);
+        let extra = u64::from(p.depth_base != 0)
+            | (u64::from(p.stencil_base != 0) << 1)
+            | ((p.utile_width_px as u64) << 8)
+            | ((p.utile_height_px as u64) << 16)
+            | ((p.sample_size_bytes as u64) << 24)
+            | ((p.sampler_count as u64) << 40);
+        self.last_m5_render_diag[8].store(extra, Ordering::Relaxed);
+        self.last_m5_render_diag[9].store(p.isp_oclqry_base, Ordering::Relaxed);
     }
 
     pub(crate) fn log_kick_timeout(
@@ -3759,19 +3857,26 @@ impl Firmware {
                             "M5 HAL300 recovery gen={} blamed_qid={} asid={} unit={:#x} {} L{} rsn={} va={:#x} rec_rsn={} walked={} slot_word={:#x} slot_mask={:#x} detail={:#x} fault_info={:#x}\n",
                             fw_gen, blamed_qid, fault_asid, fault_unit, fault_rw, fault_level, fault_reason, fault_va, reason, walked, slot_w, slot_mask, detail, finfo,
                         );
+                        let extra = self.last_m5_render_diag[8].load(Ordering::Relaxed);
                         dev_warn!(
                             dev,
-                            "M5 last render: {}x{} L={} S={} flags={:#x} vdm={:#x} bg={:#x} eot={:#x} scis={:#x} dbias={:#x} zls={:#x}\n",
+                            "M5 last render: {}x{} L={} S={} ut={}x{} ssz={} smpl={} zs={} flags={:#x} vdm={:#x} bg={:#x} eot={:#x} scis={:#x} dbias={:#x} ocl={:#x} zls={:#x}\n",
                             (geom >> 48) & 0xffff,
                             (geom >> 32) & 0xffff,
                             (geom >> 16) & 0xffff,
                             geom & 0xffff,
+                            (extra >> 8) & 0xff,
+                            (extra >> 16) & 0xff,
+                            (extra >> 24) & 0xffff,
+                            (extra >> 40) & 0xffff,
+                            extra & 3,
                             self.last_m5_render_diag[1].load(Ordering::Relaxed),
                             self.last_m5_render_diag[2].load(Ordering::Relaxed),
                             self.last_m5_render_diag[3].load(Ordering::Relaxed),
                             self.last_m5_render_diag[4].load(Ordering::Relaxed),
                             self.last_m5_render_diag[5].load(Ordering::Relaxed),
                             self.last_m5_render_diag[6].load(Ordering::Relaxed),
+                            self.last_m5_render_diag[9].load(Ordering::Relaxed),
                             self.last_m5_render_diag[7].load(Ordering::Relaxed),
                         );
                     } else {
@@ -3861,7 +3966,7 @@ impl Firmware {
                                     unsafe {
                                         (
                                             u32::from_le(core::ptr::read_volatile(pb.cast::<u32>())),
-                                            u32::from_le(core::ptr::read_volatile(pb.add(0x20).cast::<u32>())),
+                                            u32::from_le(core::ptr::read_volatile(pb.add(0x30).cast::<u32>())),
                                             u32::from_le(core::ptr::read_volatile(pb.add(0x40).cast::<u32>())),
                                             u32::from_le(core::ptr::read_volatile(pb.add(0x50).cast::<u32>())),
                                         )
@@ -4002,20 +4107,29 @@ impl Firmware {
     /// firmware events `0x70..=0x7f` fill bits `16..31` of event word 3).
     /// Always prefers the lowest free `pair_id` so warm device-lifetime PB/UMA pools are reused.
     pub(crate) fn checkout_classic_render_pipe(&self) -> Result<KBox<ClassicRenderPipe>> {
-        let (pair_id, existing) = {
-            let mut pool = self.classic_render_pipes.lock();
-            let mut chosen: Option<u32> = None;
-            let cap = CLASSIC_RENDER_MAX_PAIRS as u32;
-            for id in 0..cap {
-                if (pool.in_use & (1u16 << id)) == 0 {
-                    pool.in_use |= 1u16 << id;
-                    chosen = Some(id);
-                    break;
+        let mut waited = 0u32;
+        let (pair_id, existing) = loop {
+            let found = {
+                let mut pool = self.classic_render_pipes.lock();
+                let mut chosen: Option<u32> = None;
+                let cap = CLASSIC_RENDER_MAX_PAIRS as u32;
+                for id in 0..cap {
+                    if (pool.in_use & (1u16 << id)) == 0 {
+                        pool.in_use |= 1u16 << id;
+                        chosen = Some(id);
+                        break;
+                    }
                 }
+                chosen.map(|id| (id, pool.pipes[id as usize].take()))
+            };
+            if let Some(pair) = found {
+                break pair;
             }
-            let id = chosen.ok_or(ENOSPC)?;
-            let prev = pool.pipes[id as usize].take();
-            (id, prev)
+            if waited >= 250 || !self.is_healthy() {
+                return Err(ENOSPC);
+            }
+            waited += 1;
+            fsleep(Delta::from_millis(2));
         };
 
         if let Some(pipe) = existing {

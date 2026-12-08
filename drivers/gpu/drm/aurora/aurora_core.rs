@@ -457,6 +457,8 @@ mod tests {
                 sgx_210c: 0,
                 num_clusters: 2,
                 fragment_busy: false,
+                work_state_word: 0x40,
+                force_fs_notify: false,
             };
             cmd::encode_sksm_render_m5(&mut ta, &mut fs, &rargs);
             let n_ta = u32::from_le_bytes([ta[0x768], ta[0x769], ta[0x76a], ta[0x76b]]) as usize;

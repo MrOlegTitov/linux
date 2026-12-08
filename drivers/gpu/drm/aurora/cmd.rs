@@ -2309,6 +2309,8 @@ pub(crate) struct SksmRenderArgs<'a> {
     pub(crate) sgx_210c: u32,
     pub(crate) num_clusters: u32,
     pub(crate) fragment_busy: bool,
+    pub(crate) work_state_word: u32,
+    pub(crate) force_fs_notify: bool,
 }
 
 struct SksmRenderPassDerived {
@@ -2457,7 +2459,7 @@ pub(crate) fn encode_sksm_render_g17p(
     ta[..0x9c0].fill(0);
     fs[..0x2240].fill(0);
 
-    let key = (a.context_id as u64) << 8;
+    let key = ((a.context_id as u64) << 8) | ((a.work_state_word & 0x3f) as u64);
     let tilemap = compact_va(a.tilemap_va);
     let layermeta = compact_va(a.layermeta_va);
     let heapmeta = compact_va(a.heapmeta_va) | (1u64 << 63);
@@ -2822,7 +2824,7 @@ pub(crate) fn encode_sksm_render_g17p(
     put_u64(fs, 0x2148, a.fs_aux_stamp_va);
     put_u32(fs, 0x2150, a.stamp_val);
     put_u32(fs, 0x2154, a.fs_qid);
-    put_u32(fs, 0x215c, u32::from(a.ordinal == 0));
+    put_u32(fs, 0x215c, u32::from(a.ordinal == 0 || a.force_fs_notify));
     put_u64(fs, 0x2160, (a.fs_kick_ts & 0x00ff_ffff_ffff) | ((a.pass_seq as u64) << 40));
     put_u64(fs, 0x2168, SKSM_FS_CURR_ID as u64);
     put_u32(fs, 0x2170, a.ordinal as u32);
@@ -2860,7 +2862,7 @@ pub(crate) fn encode_sksm_render_m5(
     ta[..0x9a0].fill(0);
     fs[..0x2240].fill(0);
 
-    let key = (a.context_id as u64) << 8;
+    let key = ((a.context_id as u64) << 8) | ((a.work_state_word & 0x3f) as u64);
     let ctx_token = ((a.context_id as u64) << 58) | 1;
     let clusters = a.num_clusters.max(1);
     let few_primitives =
