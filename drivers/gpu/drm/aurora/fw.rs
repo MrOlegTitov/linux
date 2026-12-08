@@ -8,6 +8,7 @@
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use kernel::bindings;
+use kernel::dma_fence::{Fence, RawDmaFence};
 use kernel::error::to_result;
 use kernel::prelude::*;
 use kernel::sync::{new_mutex, new_spinlock_irq, Arc, Mutex, SpinLockIrq};
@@ -131,6 +132,25 @@ struct TvbGrowQueue {
 struct SksmRenderGraphPool {
     in_use: u16,
     graphs: [Option<KBox<crate::queue::SksmRenderGraph>>; 16],
+}
+
+/// Device-wide Classic 27.2 cross-VM engine activity tracker:
+/// prevents cross-VM Compute/Render overlap and shared Compute `uma_slot=1` contention
+/// while preserving full cross-VM Render parallelism across distinct pairs.
+struct ClassicEngineTrack {
+    active_comp: Option<(u32, Fence)>,
+    active_renders: KVec<(u32, Fence)>,
+}
+
+/// RAII exclusion guard preventing concurrent ring/PointerBlock mutation during firmware recovery.
+pub(crate) struct KickGateGuard<'a> {
+    fw: &'a Firmware,
+}
+
+impl Drop for KickGateGuard<'_> {
+    fn drop(&mut self) {
+        self.fw.kick_in_flight.fetch_sub(1, Ordering::Release);
+    }
 }
 
 /* =========================================================================
@@ -596,6 +616,8 @@ pub(crate) struct Firmware {
     /* Lockless fast-path pointers published once at boot (safe in hard-IRQ!) */
     event_state_ptr: AtomicU64,
     event_ring_ptr: AtomicU64,
+    sec_event_state_ptr: AtomicU64,
+    sec_event_ring_ptr: AtomicU64,
     stats_state_ptr: AtomicU64,
     priv_cpu_ptr: AtomicU64,
     priv_gpu_va: AtomicU64,
@@ -623,6 +645,7 @@ pub(crate) struct Firmware {
     completions_total: AtomicU64,
     classic_recovery_work: AtomicU64,
     classic_recovery_active: AtomicBool,
+    kick_in_flight: AtomicU32,
     classic_last_fault_info: AtomicU64,
     classic_last_fault_addr: AtomicU64,
     classic_last_blamed_qid: AtomicI32,
@@ -640,6 +663,8 @@ pub(crate) struct Firmware {
     classic_comp_pipes: Mutex<[Option<KBox<ClassicCompPipe>>; CLASSIC_COMP_MAX_PIPES]>,
     #[pin]
     classic_render_pipes: Mutex<ClassicRenderPipePool>,
+    #[pin]
+    classic_engine_track: Mutex<ClassicEngineTrack>,
     #[pin]
     sksm_comp_graphs: Mutex<[Option<KBox<crate::queue::SksmComputeGraph>>; 32]>,
     #[pin]
@@ -717,6 +742,8 @@ impl Firmware {
                 rtkit_iova_cursor: AtomicU64::new(spec.fw_host_va_base + 0x4000_0000),
                 event_state_ptr: AtomicU64::new(0),
                 event_ring_ptr: AtomicU64::new(0),
+                sec_event_state_ptr: AtomicU64::new(0),
+                sec_event_ring_ptr: AtomicU64::new(0),
                 stats_state_ptr: AtomicU64::new(0),
                 priv_cpu_ptr: AtomicU64::new(0),
                 priv_gpu_va: AtomicU64::new(0),
@@ -755,6 +782,7 @@ impl Firmware {
                 completions_total: AtomicU64::new(0),
                 classic_recovery_work: AtomicU64::new(0),
                 classic_recovery_active: AtomicBool::new(false),
+                kick_in_flight: AtomicU32::new(0),
                 classic_last_fault_info: AtomicU64::new(0),
                 classic_last_fault_addr: AtomicU64::new(0),
                 classic_last_blamed_qid: AtomicI32::new(-1),
@@ -769,6 +797,10 @@ impl Firmware {
                     in_use: 0,
                     next_hint: 0,
                     pipes: [const { None }; CLASSIC_RENDER_MAX_PAIRS],
+                }),
+                classic_engine_track <- new_mutex!(ClassicEngineTrack {
+                    active_comp: None,
+                    active_renders: KVec::new(),
                 }),
                 sksm_comp_graphs <- new_mutex!([const { None }; 32]),
                 sksm_render_graphs <- new_mutex!(SksmRenderGraphPool {
@@ -887,6 +919,8 @@ impl Firmware {
             sec_devctl_ring: core::ptr::null_mut(),
             event_state: core::ptr::null_mut(),
             event_ring: core::ptr::null_mut(),
+            sec_event_state: core::ptr::null_mut(),
+            sec_event_ring: core::ptr::null_mut(),
             work_states: [core::ptr::null_mut(); 12],
             work_rings: [core::ptr::null_mut(); 12],
             ready_ctrl_word: core::ptr::null_mut(),
@@ -1006,6 +1040,8 @@ impl Firmware {
             sec_devctl_ring: core::ptr::null_mut(),
             event_state: core::ptr::null_mut(),
             event_ring: core::ptr::null_mut(),
+            sec_event_state: core::ptr::null_mut(),
+            sec_event_ring: core::ptr::null_mut(),
             work_states: [core::ptr::null_mut(); 12],
             work_rings: [core::ptr::null_mut(); 12],
             ready_ctrl_word: core::ptr::null_mut(),
@@ -1191,6 +1227,10 @@ impl Firmware {
         let ready_word = owned.data.ready_ctrl_word;
         self.event_state_ptr.store(owned.data.event_state as usize as u64, Ordering::Release);
         self.event_ring_ptr.store(owned.data.event_ring as usize as u64, Ordering::Release);
+        self.sec_event_state_ptr
+            .store(owned.data.sec_event_state as usize as u64, Ordering::Release);
+        self.sec_event_ring_ptr
+            .store(owned.data.sec_event_ring as usize as u64, Ordering::Release);
         // SAFETY: `priv_cluster` is 0x90000 bytes; stats ring state sits at +0x00c0.
         self.stats_state_ptr.store(
             unsafe { owned.data.priv_cluster.cpu.add(0x00c0) } as usize as u64,
@@ -1602,6 +1642,10 @@ impl Firmware {
         let sec_ctrl = owned.data.sec_ctrl_state;
         self.event_state_ptr.store(owned.data.event_state as usize as u64, Ordering::Release);
         self.event_ring_ptr.store(owned.data.event_ring as usize as u64, Ordering::Release);
+        self.sec_event_state_ptr
+            .store(owned.data.sec_event_state as usize as u64, Ordering::Release);
+        self.sec_event_ring_ptr
+            .store(owned.data.sec_event_ring as usize as u64, Ordering::Release);
         let pri_status_a_off: usize = if self.spec.is_m5_family() { 0x00f200 } else { 0x00ee40 };
         // SAFETY: `priv_cluster` is 0x180000 bytes; SKSM stats state sits at `pri_status_a_off + 0x280`.
         self.stats_state_ptr.store(
@@ -1721,7 +1765,7 @@ impl Firmware {
 
     /// Raw hard-IRQ & threaded message handler: drains completion events directly
     /// into per-QID leaf `StampSlot`s with ZERO global device mutex.
-    fn handle_msg_irq(&self, _is_secondary: bool, ep: u8, msg: u64) -> bool {
+    fn handle_msg_irq(&self, is_secondary: bool, ep: u8, msg: u64) -> bool {
         if ep != regs::EP_FIRMWARE {
             return false;
         }
@@ -1730,16 +1774,32 @@ impl Firmware {
             return true;
         }
         if msg == regs::RTKIT_MSG_EVENTS {
-            self.drain_events_hardirq();
+            self.drain_event_ring_hardirq(is_secondary);
             return true;
         }
         false
     }
 
     fn drain_events_hardirq(&self) {
+        self.drain_event_ring_hardirq(false);
+        if self.sec_event_state_ptr.load(Ordering::Acquire) != 0 {
+            self.drain_event_ring_hardirq(true);
+        }
+    }
+
+    fn drain_event_ring_hardirq(&self, is_secondary: bool) {
         let _guard = self.event_lock.lock();
-        let st = self.event_state_ptr.load(Ordering::Acquire) as usize as *mut FwRingState;
-        let ring = self.event_ring_ptr.load(Ordering::Acquire) as usize as *mut FwEventRecord;
+        let (st, ring) = if is_secondary {
+            (
+                self.sec_event_state_ptr.load(Ordering::Acquire) as usize as *mut FwRingState,
+                self.sec_event_ring_ptr.load(Ordering::Acquire) as usize as *mut FwEventRecord,
+            )
+        } else {
+            (
+                self.event_state_ptr.load(Ordering::Acquire) as usize as *mut FwRingState,
+                self.event_ring_ptr.load(Ordering::Acquire) as usize as *mut FwEventRecord,
+            )
+        };
         if st.is_null() || ring.is_null() {
             return;
         }
@@ -3190,6 +3250,124 @@ impl Firmware {
         self.classic_recovery_active.load(Ordering::Acquire)
     }
 
+    /// Acquire the submission exclusion gate, waiting up to 12 s if firmware recovery is active.
+    /// While held, `run_classic_recovery()` will wait for this guard to drop before publishing
+    /// SKSM `recovery_target` pointers or writing recovery `phase = 2`.
+    pub(crate) fn enter_kick_gate(&self) -> Result<KickGateGuard<'_>> {
+        let mut waited_ms: u32 = 0;
+        loop {
+            while self.classic_recovery_active.load(Ordering::Acquire) {
+                if !self.healthy.load(Ordering::Acquire) {
+                    return Err(EIO);
+                }
+                if waited_ms >= 12_000 {
+                    return Err(ETIMEDOUT);
+                }
+                fsleep(Delta::from_millis(1));
+                waited_ms += 1;
+            }
+            self.kick_in_flight.fetch_add(1, Ordering::AcqRel);
+            if !self.classic_recovery_active.load(Ordering::Acquire) {
+                return Ok(KickGateGuard { fw: self });
+            }
+            self.kick_in_flight.fetch_sub(1, Ordering::Release);
+        }
+    }
+
+    fn wait_fence_list(fences: &[Fence], wait_ms: u32) -> Result {
+        for f in fences.iter() {
+            if shim::fence_is_signaled(f.raw()) {
+                continue;
+            }
+            // SAFETY: `f.raw()` is a live referenced `struct dma_fence`.
+            let ret = unsafe {
+                bindings::dma_fence_wait_timeout(
+                    f.raw(),
+                    true,
+                    bindings::__msecs_to_jiffies(wait_ms) as isize,
+                )
+            };
+            if ret < 0 {
+                return Err(Error::from_errno(ret as i32));
+            }
+            if ret == 0 {
+                return Err(ETIMEDOUT);
+            }
+        }
+        Ok(())
+    }
+
+    /// Classic 27.2 cross-VM safety: wait for any active Compute or Render of another VM
+    /// before publishing a Compute command (protects shared compute `uma_slot = 1` and prevents
+    /// cross-VM compute/render overlap).
+    pub(crate) fn classic_wait_before_compute(&self, vm_id: u32, wait_ms: u32) -> Result {
+        let mut to_wait: KVec<Fence> = KVec::new();
+        {
+            let mut tr = self.classic_engine_track.lock();
+            if let Some((cid, ref f)) = tr.active_comp {
+                if shim::fence_is_signaled(f.raw()) {
+                    tr.active_comp = None;
+                } else if cid != vm_id {
+                    let _ = to_wait.push(f.clone(), GFP_KERNEL);
+                }
+            }
+            let mut i = 0usize;
+            while i < tr.active_renders.len() {
+                if shim::fence_is_signaled(tr.active_renders[i].1.raw()) {
+                    let _ = tr.active_renders.swap_remove(i);
+                } else {
+                    if tr.active_renders[i].0 != vm_id {
+                        let _ = to_wait.push(tr.active_renders[i].1.clone(), GFP_KERNEL);
+                    }
+                    i += 1;
+                }
+            }
+        }
+        Self::wait_fence_list(&to_wait, wait_ms)
+    }
+
+    /// Classic 27.2 cross-VM safety: wait for any active Compute of another VM before publishing
+    /// a Render command. Renders of different VMs on distinct pairs still overlap in parallel.
+    pub(crate) fn classic_wait_before_render(&self, vm_id: u32, wait_ms: u32) -> Result {
+        let mut to_wait: KVec<Fence> = KVec::new();
+        {
+            let mut tr = self.classic_engine_track.lock();
+            if let Some((cid, ref f)) = tr.active_comp {
+                if shim::fence_is_signaled(f.raw()) {
+                    tr.active_comp = None;
+                } else if cid != vm_id {
+                    let _ = to_wait.push(f.clone(), GFP_KERNEL);
+                }
+            }
+        }
+        Self::wait_fence_list(&to_wait, wait_ms)
+    }
+
+    pub(crate) fn classic_note_compute(&self, vm_id: u32, fence: Fence) {
+        let mut tr = self.classic_engine_track.lock();
+        tr.active_comp = Some((vm_id, fence));
+    }
+
+    pub(crate) fn classic_note_render(&self, vm_id: u32, fence: Fence) {
+        let mut tr = self.classic_engine_track.lock();
+        let mut updated = false;
+        let mut i = 0usize;
+        while i < tr.active_renders.len() {
+            if tr.active_renders[i].0 == vm_id {
+                tr.active_renders[i].1 = fence.clone();
+                updated = true;
+                i += 1;
+            } else if shim::fence_is_signaled(tr.active_renders[i].1.raw()) {
+                let _ = tr.active_renders.swap_remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        if !updated {
+            let _ = tr.active_renders.push((vm_id, fence), GFP_KERNEL);
+        }
+    }
+
     /// Register a retained SKSM queue's 0x80-byte `PointerBlock` CPU address for `qid`
     /// so `phase 1 -> 2` recovery can publish `recovery_target (+0x50) = producer (+0x40)`.
     pub(crate) fn register_sksm_pblock(&self, qid: u32, pblock_cpu: usize) {
@@ -3283,7 +3461,15 @@ impl Firmware {
                 let finfo = self.classic_last_fault_info.load(Ordering::Acquire);
                 let faddr = self.classic_last_fault_addr.load(Ordering::Acquire);
                 let blamed_qid = self.classic_last_blamed_qid.load(Ordering::Acquire);
-                let fault_asid = ((finfo >> 24) & 0x3f) as u32;
+                /* Exact Apple UAT fault_info layout:
+                 * bits [22:17] = vm_slot (ASID), [16:9] = unit_code, [8:7] = level,
+                 * bit 4 = read (1=R, 0=W), [3:1] = reason, addr = fault_addr << 6. */
+                let fault_asid = ((finfo >> 17) & 0x3f) as u32;
+                let fault_unit = ((finfo >> 9) & 0xff) as u32;
+                let fault_level = ((finfo >> 7) & 3) as u32;
+                let fault_rw = if (finfo & 0x10) != 0 { "R" } else { "W" };
+                let fault_reason = ((finfo >> 1) & 7) as u32;
+                let fault_va = faddr << 6;
 
                 if !is_classic && !self.raw_dev.is_null() {
                     // SAFETY: `raw_dev` is live for `Firmware` lifetime.
@@ -3304,16 +3490,25 @@ impl Firmware {
                         };
                         dev_warn!(
                             dev,
-                            "M5 HAL300 recovery gen={} blamed_qid={} asid={} reason={} walked={} slot_word={:#x} slot_mask={:#x} detail={:#x} fault_info={:#x} fault_addr={:#x}\n",
-                            fw_gen, blamed_qid, fault_asid, reason, walked, slot_w, slot_mask, detail, finfo, faddr,
+                            "M5 HAL300 recovery gen={} blamed_qid={} asid={} unit={:#x} {} L{} rsn={} va={:#x} rec_rsn={} walked={} slot_word={:#x} slot_mask={:#x} detail={:#x} fault_info={:#x}\n",
+                            fw_gen, blamed_qid, fault_asid, fault_unit, fault_rw, fault_level, fault_reason, fault_va, reason, walked, slot_w, slot_mask, detail, finfo,
                         );
                     } else {
                         dev_warn!(
                             dev,
-                            "G17P HAL200 recovery gen={} blamed_qid={} asid={} fault_info={:#x} fault_addr={:#x}\n",
-                            fw_gen, blamed_qid, fault_asid, finfo, faddr,
+                            "G17P HAL200 recovery gen={} blamed_qid={} asid={} unit={:#x} {} L{} rsn={} va={:#x} fault_info={:#x}\n",
+                            fw_gen, blamed_qid, fault_asid, fault_unit, fault_rw, fault_level, fault_reason, fault_va, finfo,
                         );
                     }
+                }
+
+                /* Wait for any in-progress host kick publishers to drain out of rings/PointerBlocks
+                 * before publishing recovery targets and acknowledging phase = 2. */
+                for _ in 0..500 {
+                    if self.kick_in_flight.load(Ordering::Acquire) == 0 {
+                        break;
+                    }
+                    fsleep(Delta::from_millis(1));
                 }
 
                 /* On SKSM (G17P HAL200 & M5 HAL300), publish PointerBlock[+0x50] = producer
@@ -4072,6 +4267,13 @@ impl Firmware {
                 let _ = slot.take();
             }
             rp.in_use = 0;
+        }
+        self.sec_event_state_ptr.store(0, Ordering::Release);
+        self.sec_event_ring_ptr.store(0, Ordering::Release);
+        {
+            let mut tr = self.classic_engine_track.lock();
+            tr.active_comp = None;
+            tr.active_renders.clear();
         }
         let _ = self.classic_comp_pool.lock().take();
     }

@@ -699,7 +699,7 @@ pub(crate) fn encode_sksm_freelist_g17p(
     put_u32(ctrl, 0x2c, pages);
     put_u64(ctrl, 0x30, run_list_va);
     put_u32(ctrl, 0x40, 4);
-    put_u32(ctrl, 0x48, if is_render { blocks * 8 } else { blocks });
+    put_u32(ctrl, 0x48, blocks * 8);
     put_u64(ctrl, 0x4c, state_va);
     if !is_render {
         put_u32(ctrl, 0x5c, 1);

@@ -115,6 +115,7 @@ pub(crate) struct SksmComputeGraph {
     last_target_stamp: u32,
     submitted: u64,
     m5_installed: bool,
+    pinned_vm: Option<Arc<Vm>>,
 }
 
 impl SksmComputeGraph {
@@ -123,15 +124,27 @@ impl SksmComputeGraph {
             return Ok(());
         }
         if !self.is_m5 {
-            vm.map_internal_pages(self.kick_gva, &self.kick_ring.pages)?;
-            vm.map_internal_pages(self.desc_gva, &self.descriptors.pages)?;
+            vm.map_internal_fw_pages(self.kick_gva, &self.kick_ring.pages)?;
+            vm.map_internal_fw_pages(self.desc_gva, &self.descriptors.pages)?;
+            vm.map_internal_fw_pages(self.preempt_gva, &self.preempt.pages)?;
+            vm.map_internal_fw_pages(self.usage_gva, &self.usage.pages)?;
+            vm.map_internal_fw_pages(self.operand_gva, &self.operand.pages)?;
+        } else {
+            vm.map_internal_pages(self.preempt_gva, &self.preempt.pages)?;
+            vm.map_internal_pages(self.usage_gva, &self.usage.pages)?;
+            vm.map_internal_pages(self.operand_gva, &self.operand.pages)?;
         }
-        vm.map_internal_pages(self.preempt_gva, &self.preempt.pages)?;
-        vm.map_internal_pages(self.usage_gva, &self.usage.pages)?;
-        vm.map_internal_pages(self.operand_gva, &self.operand.pages)?;
         let pages = gem::bo_dma_pages(&self._pool_bo, bound_dev, 0, self.pool_bytes as u64, false)?;
         vm.map_internal_pages(self.pool_gva, &pages)?;
         if self.mapped_asid != vm.asid {
+            /* Clear QueueRecord::unk_38 on owner switch (matches QueueRecord::set_compute_owner). */
+            if !self.is_m5 {
+                // SAFETY: `graph.cpu + 0x38` is inside the 48 KiB coherent `graph` object.
+                unsafe {
+                    core::ptr::write_volatile(self.graph.cpu.add(0x38).cast::<u32>(), 0u32);
+                }
+                self.graph.clean_range(0, 0xc0);
+            }
             self.needs_reconfig = true;
             self.mapped_asid = vm.asid;
         }
@@ -197,12 +210,12 @@ impl SksmComputeGraph {
 
         let kick_ring = fw.alloc_fw_obj_with_lower(0x20000, kick_gva)?;
         if !is_m5 {
-            vm.map_internal_pages(kick_gva, &kick_ring.pages)?;
+            vm.map_internal_fw_pages(kick_gva, &kick_ring.pages)?;
         }
 
         let descriptors = fw.alloc_fw_obj_with_lower(SKSM_COMP_SLOTS * SKSM_COMP_DESC_STRIDE, desc_gva)?;
         if !is_m5 {
-            vm.map_internal_pages(desc_gva, &descriptors.pages)?;
+            vm.map_internal_fw_pages(desc_gva, &descriptors.pages)?;
         }
 
         let graph = fw.alloc_fw_obj(0xc000, false)?;
@@ -211,14 +224,26 @@ impl SksmComputeGraph {
         let ctx_state = fw.alloc_fw_obj(0xc000, false)?;
 
         let preempt = fw.alloc_fw_obj_with_lower(0x4000, preempt_gva)?;
-        vm.map_internal_pages(preempt_gva, &preempt.pages)?;
+        if !is_m5 {
+            vm.map_internal_fw_pages(preempt_gva, &preempt.pages)?;
+        } else {
+            vm.map_internal_pages(preempt_gva, &preempt.pages)?;
+        }
 
         let usage = fw.alloc_fw_obj_with_lower(PAGE_SIZE, usage_gva)?;
-        vm.map_internal_pages(usage_gva, &usage.pages)?;
+        if !is_m5 {
+            vm.map_internal_fw_pages(usage_gva, &usage.pages)?;
+        } else {
+            vm.map_internal_pages(usage_gva, &usage.pages)?;
+        }
 
         let operand_bytes: usize = if is_m5 { 0x44000 } else { 0x14000 };
         let operand = fw.alloc_fw_obj_with_lower(operand_bytes, operand_gva)?;
-        vm.map_internal_pages(operand_gva, &operand.pages)?;
+        if !is_m5 {
+            vm.map_internal_fw_pages(operand_gva, &operand.pages)?;
+        } else {
+            vm.map_internal_pages(operand_gva, &operand.pages)?;
+        }
 
         let context_high = if is_m5 {
             None
@@ -228,7 +253,8 @@ impl SksmComputeGraph {
 
         let fl_ctrl = fw.alloc_fw_obj(PAGE_SIZE, false)?;
         let fl_state = fw.alloc_fw_obj(PAGE_SIZE, false)?;
-        let fl_slot = qid; /* qid >= 2, cleanly clear of boot slots 0 & 1 */
+        /* Compute free-list slots occupy 1..=128 as `qid + 1`; render pools occupy 129..=255. */
+        let fl_slot = qid + 1;
 
         /* Allocate USC private-memory pool BO (non-contiguous shmem pages) */
         let (pool_bo, pool_bytes) = if is_m5 {
@@ -441,6 +467,7 @@ impl SksmComputeGraph {
                 last_target_stamp: 0,
                 submitted: 0,
                 m5_installed: false,
+                pinned_vm: None,
             },
             GFP_KERNEL,
         )?)
@@ -574,6 +601,7 @@ pub(crate) struct SksmRenderGraph {
     submitted: u64,
     m5_installed: bool,
     aux_fb_dirty: [bool; SKSM_RENDER_SLOTS],
+    pinned_vm: Option<Arc<Vm>>,
 }
 
 impl SksmRenderGraph {
@@ -582,9 +610,9 @@ impl SksmRenderGraph {
             return Ok(());
         }
         if !self.is_m5 {
-            vm.map_internal_pages(self.ta_kick_gva, &self.ta_kick_ring.pages)?;
-            vm.map_internal_pages(self.fs_kick_gva, &self.fs_kick_ring.pages)?;
-            vm.map_internal_pages(self.desc_gva, &self.descriptors.pages)?;
+            vm.map_internal_fw_pages(self.ta_kick_gva, &self.ta_kick_ring.pages)?;
+            vm.map_internal_fw_pages(self.fs_kick_gva, &self.fs_kick_ring.pages)?;
+            vm.map_internal_fw_pages(self.desc_gva, &self.descriptors.pages)?;
         }
         vm.map_internal_pages(self.state_gva, &self.state_obj.pages)?;
         vm.map_internal_pages(
@@ -704,11 +732,11 @@ impl SksmRenderGraph {
 
             let ta_kick_ring = fw.alloc_fw_obj_with_lower(0x20000, ta_kick_gva)?;
             if !is_m5 {
-                vm.map_internal_pages(ta_kick_gva, &ta_kick_ring.pages)?;
+                vm.map_internal_fw_pages(ta_kick_gva, &ta_kick_ring.pages)?;
             }
             let fs_kick_ring = fw.alloc_fw_obj_with_lower(0x20000, fs_kick_gva)?;
             if !is_m5 {
-                vm.map_internal_pages(fs_kick_gva, &fs_kick_ring.pages)?;
+                vm.map_internal_fw_pages(fs_kick_gva, &fs_kick_ring.pages)?;
             }
 
             let descriptors = fw.alloc_fw_obj_with_lower(
@@ -716,7 +744,7 @@ impl SksmRenderGraph {
                 desc_gva,
             )?;
             if !is_m5 {
-                vm.map_internal_pages(desc_gva, &descriptors.pages)?;
+                vm.map_internal_fw_pages(desc_gva, &descriptors.pages)?;
             }
 
             let queues = fw.alloc_fw_obj(0x1c000, false)?;
@@ -1078,6 +1106,7 @@ impl SksmRenderGraph {
                     submitted: 0,
                     m5_installed: false,
                     aux_fb_dirty: [true; SKSM_RENDER_SLOTS],
+                    pinned_vm: None,
                 },
                 GFP_KERNEL,
             )?)
@@ -1664,14 +1693,19 @@ impl Queue {
         let is_g15_abi = self.spec.is_classic_g15();
 
         for cmd in cmds.iter() {
-            if self.fw.is_classic_recovering() {
-                for _ in 0..600 {
-                    if !self.fw.is_classic_recovering() || !self.fw.is_healthy() {
-                        break;
+            let _kick_guard = match self.fw.enter_kick_gate() {
+                Ok(guard) => guard,
+                Err(e) => {
+                    if !self.fw.is_healthy() {
+                        self.stamp_slot.abort_all(EIO);
+                        self.render_stamp_slot.abort_all(EIO);
+                        if self.spec.is_classic() {
+                            self.vm.abort_classic_render_slot(EIO);
+                        }
                     }
-                    fsleep(Delta::from_millis(1));
+                    return Err(e);
                 }
-            }
+            };
             if !self.fw.is_healthy() {
                 self.stamp_slot.abort_all(EIO);
                 self.render_stamp_slot.abort_all(EIO);
@@ -1779,6 +1813,7 @@ impl Queue {
                 }
                 let ts_writes = self.resolve_timestamps(cmd, true)?;
                 if self.spec.is_classic() {
+                    self.fw.classic_wait_before_compute(self.vm.id, wait_ms)?;
                     let pool = self.vm.commit_classic_compute_pool(&self.fw)?;
                     let (fence, stamp_val) =
                         self.stamp_slot.push_full(cmd.seq, true, core::ptr::null_mut(), ts_writes)?;
@@ -1855,9 +1890,11 @@ impl Queue {
                     cwork.clean_range(cs_off, 0x300);
                     shim::dsb_sy();
 
-                    /* Optional FS -> Compute hardware barrier (waiting on VM FS user_stamp) */
+                    /* Optional FS -> Compute hardware barrier (waiting on VM FS user_stamp).
+                     * G15S requires Hold=1 on all cross-engine barriers; G16G requires Hold=1
+                     * whenever the producer render carried InitBM. */
                     let mut c_head = pipe.head;
-                    if let Some((fs_user_stamp_va, fs_target, fs_ev)) = prior_render_bar {
+                    if let Some((fs_user_stamp_va, fs_target, fs_ev, fs_had_initbm)) = prior_render_bar {
                         // SAFETY: `cb_off + 0x40 <= CL_WORK_TOTAL_BYTES`.
                         unsafe {
                             let bd = core::slice::from_raw_parts_mut(cwork.cpu.add(cb_off), 0x40);
@@ -1867,7 +1904,7 @@ impl Queue {
                                 fs_target,
                                 fs_ev,
                                 target_stamp,
-                                false,
+                                is_g15_abi || fs_had_initbm,
                             );
                         }
                         cwork.clean_range(cb_off, 0x40);
@@ -1925,6 +1962,7 @@ impl Queue {
                         self.vm.abort_classic_render_slot(EIO);
                         return Err(EIO);
                     }
+                    self.fw.classic_note_compute(self.vm.id, fence.clone());
                     g.last_compute_seq = cmd.seq;
                     g.last_was_compute = true;
                     fence
@@ -2260,6 +2298,7 @@ impl Queue {
                     fence
                 }
             } else if self.spec.is_classic() {
+                self.fw.classic_wait_before_render(self.vm.id, wait_ms)?;
                 let comp_bar = if self.stamp_slot.in_flight() > 0 {
                     g.classic_comp.as_ref().and_then(|cp| {
                         if cp.submitted > 0 {
@@ -2280,6 +2319,7 @@ impl Queue {
                     st.pipe.pool.as_deref().ok_or(ENODEV)?,
                     self.vm.id,
                 );
+                st.last_render_had_initbm = acq.init_buffer;
                 let geo = ClassicGeometry::new(&cmd.render, acq.heap_gva, self.num_clusters, self.spec.gpu_gen);
                 let (fence, stamp_val) =
                     st.stamp_slot.push_full(cmd.seq, false, g.progress_vmap_ptr, ts_writes)?;
@@ -2372,9 +2412,40 @@ impl Queue {
                 rw.clean_range_nodsb(fs_seq_off, 0x380);
                 shim::dsb_sy();
 
-                /* Push TA ring entries: [InitBM if first VM render], [optional FS->TA barrier],
-                 * [optional Compute->TA barrier], ta_work */
+                /* Push TA ring entries:
+                 * [Compute->TA hold barrier before InitBM if active], [InitBM],
+                 * [optional FS->TA barrier], [optional Compute->TA barrier], ta_work */
                 let mut ta_head = pipe.ta_head;
+                let mut ta_waited_compute = false;
+                if acq.init_buffer && (cmd.render.ta_prior_compute != 0 || is_g15_abi) {
+                    if let Some((comp_user_stamp_va, comp_target, comp_ev)) = comp_bar {
+                        let ta_comp_bar_off = ta_bar_off + 0x40;
+                        // SAFETY: `ta_comp_bar_off + 0x40 <= CL_R_WORK_TOTAL_BYTES`.
+                        unsafe {
+                            let bd = core::slice::from_raw_parts_mut(rw.cpu.add(ta_comp_bar_off), 0x40);
+                            cmd::encode_classic_barrier(
+                                bd,
+                                comp_user_stamp_va,
+                                comp_target,
+                                comp_ev,
+                                target_stamp,
+                                true,
+                            );
+                        }
+                        rw.clean_range_nodsb(ta_comp_bar_off, 0x40);
+                        let idx = (ta_head & 0xff) as usize;
+                        ta_head = (ta_head + 1) & 0xff;
+                        // SAFETY: inside `CL_R_TA_RING_OFF`.
+                        unsafe {
+                            core::ptr::write_volatile(
+                                rg.cpu.add(CL_R_TA_RING_OFF + idx * 8).cast::<u64>(),
+                                (rw.gpu_va + ta_comp_bar_off as u64).to_le(),
+                            );
+                            rg.clean_range_nodsb(CL_R_TA_RING_OFF + idx * 8, 64);
+                        }
+                        ta_waited_compute = true;
+                    }
+                }
                 if acq.init_buffer {
                     let idx = (ta_head & 0xff) as usize;
                     ta_head = (ta_head + 1) & 0xff;
@@ -2417,8 +2488,7 @@ impl Queue {
                         rg.clean_range_nodsb(CL_R_TA_RING_OFF + idx * 8, 64);
                     }
                 }
-                let mut ta_waited_compute = false;
-                if cmd.render.ta_prior_compute != 0 {
+                if !ta_waited_compute && cmd.render.ta_prior_compute != 0 {
                     if let Some((comp_user_stamp_va, comp_target, comp_ev)) = comp_bar {
                         let ta_comp_bar_off = ta_bar_off + 0x40;
                         // SAFETY: `ta_comp_bar_off + 0x40 <= CL_R_WORK_TOTAL_BYTES`.
@@ -2430,7 +2500,7 @@ impl Queue {
                                 comp_target,
                                 comp_ev,
                                 target_stamp,
-                                acq.init_buffer,
+                                is_g15_abi || acq.init_buffer,
                             );
                         }
                         rw.clean_range_nodsb(ta_comp_bar_off, 0x40);
@@ -2476,20 +2546,9 @@ impl Queue {
                     rg.clean_range(CL_R_TA_QSTATE_OFF, 0x60);
                 }
 
-                /* Push FS ring entries: own-TA barrier (scene + 0x340), [optional Compute->FS barrier], fs_work */
+                /* Push FS ring entries: [optional Compute->FS barrier FIRST], own-TA barrier
+                 * (scene + 0x340), fs_work (matches g16::engine::submit_render). */
                 let mut fs_head = pipe.fs_head;
-                {
-                    let idx = (fs_head & 0xff) as usize;
-                    fs_head = (fs_head + 1) & 0xff;
-                    // SAFETY: inside `CL_R_FS_RING_OFF`.
-                    unsafe {
-                        core::ptr::write_volatile(
-                            rg.cpu.add(CL_R_FS_RING_OFF + idx * 8).cast::<u64>(),
-                            (acq.scene_fw + 0x340).to_le(),
-                        );
-                        rg.clean_range_nodsb(CL_R_FS_RING_OFF + idx * 8, 64);
-                    }
-                }
                 if cmd.render.frag_prior_compute != 0 && !ta_waited_compute {
                     if let Some((comp_user_stamp_va, comp_target, comp_ev)) = comp_bar {
                         // SAFETY: `fs_bar_off + 0x40 <= CL_R_WORK_TOTAL_BYTES`.
@@ -2501,7 +2560,7 @@ impl Queue {
                                 comp_target,
                                 comp_ev,
                                 target_stamp,
-                                acq.init_buffer,
+                                is_g15_abi || acq.init_buffer,
                             );
                         }
                         rw.clean_range_nodsb(fs_bar_off, 0x40);
@@ -2515,6 +2574,18 @@ impl Queue {
                             );
                             rg.clean_range_nodsb(CL_R_FS_RING_OFF + idx * 8, 64);
                         }
+                    }
+                }
+                {
+                    let idx = (fs_head & 0xff) as usize;
+                    fs_head = (fs_head + 1) & 0xff;
+                    // SAFETY: inside `CL_R_FS_RING_OFF`.
+                    unsafe {
+                        core::ptr::write_volatile(
+                            rg.cpu.add(CL_R_FS_RING_OFF + idx * 8).cast::<u64>(),
+                            (acq.scene_fw + 0x340).to_le(),
+                        );
+                        rg.clean_range_nodsb(CL_R_FS_RING_OFF + idx * 8, 64);
                     }
                 }
                 let fs_idx = (fs_head & 0xff) as usize;
@@ -2568,6 +2639,7 @@ impl Queue {
                     return Err(EIO);
                 }
                 drop(rp_guard);
+                self.fw.classic_note_render(self.vm.id, fence.clone());
 
                 g.last_render_seq = cmd.seq;
                 g.last_was_compute = false;
@@ -3412,7 +3484,7 @@ impl PinnedDrop for Queue {
             self.fw.return_classic_comp_pipe(pipe);
         } else {
             if self.fw.is_classic_recovering() {
-                for _ in 0..600 {
+                for _ in 0..12_000 {
                     if !self.fw.is_classic_recovering() || !self.fw.is_healthy() {
                         break;
                     }
@@ -3437,8 +3509,34 @@ impl PinnedDrop for Queue {
                 self.stamp_slot.detach_pages();
                 sc.stamp_base = self.stamp_slot.current_stamp();
                 if self.fw.is_healthy() && drained {
-                    self.fw.return_sksm_comp_graph(sc);
+                    if sc.submitted > 0 {
+                        if self.fw.sksm_release_scheduler_state(sc.ctx_state.cpu, sc.ctx_state.gpu_va) {
+                            /* Re-seed scheduler header & force QueueConfig rebind for the next VM. */
+                            // SAFETY: `ctx_state` is 48 KiB coherent DMA memory.
+                            unsafe {
+                                let cs = core::slice::from_raw_parts_mut(sc.ctx_state.cpu, 0x4000);
+                                cs.fill(0);
+                                put_u64(cs, 0x0000, 0x0000_0100_0000_ffff);
+                                put_u64(cs, 0x0020, 0x0002_0000_0000_0000);
+                                put_u64(cs, 0x0030, 0x0000_0000_ff00_0000);
+                                sc.ctx_state.clean_range(0, 0x4000);
+                            }
+                            shim::dsb_sy();
+                            sc.needs_reconfig = true;
+                            self.fw.return_sksm_comp_graph(sc);
+                        } else {
+                            /* Release timed out: keep VM/ASID pinned so firmware never faults on TTB0[asid]=0. */
+                            sc.pinned_vm = Some(self.vm.clone());
+                            keep_qid_quarantined = true;
+                            self.fw.quarantine_sksm_comp_graph(sc);
+                        }
+                    } else {
+                        self.fw.return_sksm_comp_graph(sc);
+                    }
                 } else if self.fw.is_healthy() {
+                    /* Keep VM/ASID pinned with quarantined graph so firmware FreeList/scheduler
+                     * never triggers an infinite unmapped-ASID recovery storm. */
+                    sc.pinned_vm = Some(self.vm.clone());
                     keep_qid_quarantined = true;
                     self.fw.quarantine_sksm_comp_graph(sc);
                 } else {
@@ -3499,7 +3597,9 @@ impl PinnedDrop for Queue {
                             sr.needs_reconfig = true;
                             self.fw.return_sksm_render_graph(slot_id, Some(sr));
                         } else {
-                            /* Release timed out: never rebind a graph whose PBState may still be bound. */
+                            /* Release timed out: never rebind a graph whose PBState may still be bound,
+                             * and keep its VM/ASID pinned until firmware shutdown. */
+                            sr.pinned_vm = Some(self.vm.clone());
                             self.fw.quarantine_sksm_render_graph(slot_id, sr);
                         }
                     } else {
@@ -3508,6 +3608,7 @@ impl PinnedDrop for Queue {
                 } else if self.fw.is_healthy() {
                     /* Never return an undrained SKSM render graph to the reusable pool:
                      * its firmware `pb_slot` may still be bound to the old VM. */
+                    sr.pinned_vm = Some(self.vm.clone());
                     self.fw.quarantine_sksm_render_graph(slot_id, sr);
                 } else {
                     drop(sr);

@@ -348,6 +348,8 @@ pub(crate) struct InitData {
     pub(crate) sec_devctl_ring: *mut FwDevctlRec,
     pub(crate) event_state: *mut FwRingState,
     pub(crate) event_ring: *mut FwEventRecord,
+    pub(crate) sec_event_state: *mut FwRingState,
+    pub(crate) sec_event_ring: *mut FwEventRecord,
     pub(crate) work_states: [*mut FwRingState; 12],
     pub(crate) work_rings: [*mut SksmWorkSlot; 12],
     pub(crate) ready_ctrl_word: *mut u32,
@@ -1095,6 +1097,8 @@ pub(crate) fn populate_sksm_bundle(
         out.sec_devctl_ring = out.bundle.cpu.add(sec_mc_off + 0x4c0).cast();
         out.event_state = out.priv_cluster.cpu.add(pri_status_a_off + 0x40).cast();
         out.event_ring = out.priv_cluster.cpu.add(pri_status_a_off + 0x2c0).cast();
+        out.sec_event_state = out.priv_cluster.cpu.add(sec_status_a_off + 0x40).cast();
+        out.sec_event_ring = out.priv_cluster.cpu.add(sec_status_a_off + 0x2c0).cast();
     }
 
     let root_buf = out.root.as_mut_slice();

@@ -29,7 +29,7 @@ use crate::fw::{
 };
 use crate::gem::{self, AuroraBo};
 use crate::shim;
-use crate::uat::{PgTable, Uat, PTE_GPU_SHARED_RW};
+use crate::uat::{PgTable, Uat, PTE_GPU_FW_SHARED_RW, PTE_GPU_SHARED_RW};
 
 const DEFAULT_KERNEL_HOLE_START: u64 = 0x70_0000_0000;
 const DEFAULT_KERNEL_HOLE_END: u64 = 0x71_0000_0000;
@@ -183,6 +183,7 @@ pub(crate) struct VmClassicRenderState {
     pub(crate) fw: Arc<Firmware>,
     pub(crate) pipe: KBox<ClassicRenderPipe>,
     pub(crate) stamp_slot: Arc<StampSlot>,
+    pub(crate) last_render_had_initbm: bool,
 }
 
 struct VmInner {
@@ -808,6 +809,7 @@ impl Vm {
                 fw: fw.clone(),
                 pipe,
                 stamp_slot: slot,
+                last_render_had_initbm: false,
             });
         }
         let st = (*guard).as_mut().ok_or(ENODEV)?;
@@ -852,9 +854,9 @@ impl Vm {
         Ok(st.stamp_slot.clone())
     }
 
-    /// Return `(fs_user_stamp_va, last_target, fs_event_id)` for an optional FS->Compute barrier
-    /// when this VM actually has an in-flight Classic render (using `user_stamp`, never `fw_stamp`).
-    pub(crate) fn classic_render_barrier_info(&self) -> Option<(u64, u32, u32)> {
+    /// Return `(fs_user_stamp_va, last_target, fs_event_id, had_initbm)` for an optional
+    /// FS->Compute barrier when this VM has an in-flight Classic render (using `user_stamp`).
+    pub(crate) fn classic_render_barrier_info(&self) -> Option<(u64, u32, u32, bool)> {
         let guard = self.classic_render_pipe.lock();
         guard.as_ref().and_then(|st| {
             if st.pipe.submitted > 0 && st.stamp_slot.in_flight() > 0 {
@@ -862,6 +864,7 @@ impl Vm {
                     st.pipe.rgraph.gpu_va + CL_R_FS_USER_STAMP_OFF as u64,
                     st.pipe.last_target,
                     st.pipe.fs_event_id,
+                    st.last_render_had_initbm,
                 ))
             } else {
                 None
@@ -1213,8 +1216,8 @@ impl Vm {
         Ok(())
     }
 
-    /// Map non-contiguous DMA pages into this VM's private kernel aperture.
-    pub(crate) fn map_internal_pages(&self, gva: u64, pages: &[u64]) -> Result {
+    /// Map non-contiguous DMA pages into this VM's private kernel aperture with explicit PTE attrs.
+    pub(crate) fn map_internal_pages_with_prot(&self, gva: u64, pages: &[u64], attrs: u64) -> Result {
         {
             let mut g = self.inner.lock();
             for (i, &pa) in pages.iter().enumerate() {
@@ -1222,13 +1225,23 @@ impl Vm {
                     gva + (i as u64) * (PAGE_SIZE as u64),
                     pa,
                     PAGE_SIZE as u64,
-                    PTE_GPU_SHARED_RW,
+                    attrs,
                 )?;
             }
             g.pt.clean_all();
         }
         self.uat.tlbi_asid(self.asid);
         Ok(())
+    }
+
+    /// Map non-contiguous DMA pages into this VM's private kernel aperture (GPU RW).
+    pub(crate) fn map_internal_pages(&self, gva: u64, pages: &[u64]) -> Result {
+        self.map_internal_pages_with_prot(gva, pages, PTE_GPU_SHARED_RW)
+    }
+
+    /// Map non-contiguous DMA pages into this VM's private kernel aperture (FW+GPU RW).
+    pub(crate) fn map_internal_fw_pages(&self, gva: u64, pages: &[u64]) -> Result {
+        self.map_internal_pages_with_prot(gva, pages, PTE_GPU_FW_SHARED_RW)
     }
 
     #[inline]
@@ -1287,7 +1300,7 @@ impl PinnedDrop for Vm {
     fn drop(self: Pin<&mut Self>) {
         if let Some(mut st) = self.classic_render_pipe.lock().take() {
             if st.fw.is_classic_recovering() {
-                for _ in 0..600 {
+                for _ in 0..12_000 {
                     if !st.fw.is_classic_recovering() || !st.fw.is_healthy() {
                         break;
                     }
