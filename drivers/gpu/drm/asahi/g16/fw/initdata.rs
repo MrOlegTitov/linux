@@ -505,11 +505,17 @@ pub(crate) const G15G_26B123: Layout = Layout {
     // The shared3 block's state word (+0x62ac + 8): with the block all zero the G15G firmware
     // never takes the first device-control records.
     state_bound: Some(0x62b4),
+    // G15-family MAIN and GLOBALS policy words (matching G15S 26B123 and the T8122 26B123
+    // runtime): write G15's 4 at MAIN +0xf24 (remapped 0x1040) instead of G16G's
+    // 0x0000000607002004, drop G16G's 0x277e policy word, and populate G15 26B123 GLOBALS words.
+    main_core_slots: Some(10),
+    main_policy: &[],
     // GLOBALS as the G15 family's 26B123 InitData version lays it out (the same version as
     // G15S): the words from 25G83 +0xe28 on sit 5 bytes up, not G16G's 4. With G16G's runs the
     // soft-fault word (25G83 +0xe28 = 3) lands one byte low, the firmware reads 0 there and an
     // unmapped shader write faults the context instead of being dropped.
     globals: G15S_26B123.globals,
+    globals_policy: &[(0x38, 1), (0x7f0, 1), (0x9dc, 50), (0xe0c, 250), (0xe31, 1)],
     ..V26B123
 };
 

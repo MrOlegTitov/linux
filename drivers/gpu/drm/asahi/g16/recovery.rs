@@ -578,6 +578,7 @@ impl Firmware {
         self.engine.frozen = true;
         let deadline = start.saturating_add(logic::RECOVERY_BUDGET_NS);
         let mut answered = false;
+        let mut kicked = false;
         let mut generation = 0;
         let mut last_phase = 0;
         loop {
@@ -591,12 +592,21 @@ impl Firmware {
                 let stage = self
                     .recovery_snapshot()
                     .unwrap_or([0; super::hw::sizes::STAGES]);
+                let fd = self.init.firmware_data();
+                let fwctl = self.firmware_r32(fd.fwctl).unwrap_or(0);
+                let sched = self.firmware_r32(fd.scheduler).unwrap_or(0);
+                let fgen = self.firmware_generation().unwrap_or(0);
                 dev_err!(
                     self.dev(),
-                    "M4 GPU recovery exceeded 1000 ms: {} (phase {}, {} flights)\n",
+                    "M4 GPU recovery exceeded 1000 ms: {} (phase {}, {} flights, gen {}/{}, fwctl {:#x}, sched {:#x}, kicked={})\n",
                     logic::Stall::of(last_phase, answered).describe(),
                     last_phase,
-                    self.engine.flights.len()
+                    self.engine.flights.len(),
+                    fgen,
+                    generation,
+                    fwctl,
+                    sched,
+                    kicked
                 );
                 for pair in 0..super::hw::sizes::RENDER_PAIRS {
                     dev_err!(
@@ -704,6 +714,19 @@ impl Firmware {
                     return Err(super::boot::eproto());
                 }
                 RecoveryAction::Wait => {
+                    if answered
+                        && !kicked
+                        && now.saturating_sub(start) >= logic::RECOVERY_BUDGET_NS / 2
+                    {
+                        kicked = true;
+                        dev_warn!(
+                            self.dev(),
+                            "M4 GPU recovery: no phase 3 in 500 ms; ringing control doorbell\n"
+                        );
+                        let _ = self
+                            .session
+                            .send(super::hw::ep::DOORBELL, super::hw::engine::DEVCTL_DOORBELL);
+                    }
                     if logic::phantom_phase0(
                         phase,
                         answered,
