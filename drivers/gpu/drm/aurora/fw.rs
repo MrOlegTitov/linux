@@ -101,6 +101,9 @@ pub(crate) struct ClassicRenderPipe {
     pub(crate) submitted: u64,
     pub(crate) stamp_base: u64,
     pub(crate) last_target: u32,
+    pub(crate) slot_target: [u32; crate::vm::CLASSIC_RENDER_SLOTS],
+    pub(crate) slot_ta_head: [u32; crate::vm::CLASSIC_RENDER_SLOTS],
+    pub(crate) slot_fs_head: [u32; crate::vm::CLASSIC_RENDER_SLOTS],
     pub(crate) registered: bool,
     pub(crate) pool: Option<KBox<crate::vm::ClassicRenderPool>>,
 }
@@ -652,6 +655,7 @@ pub(crate) struct Firmware {
     sksm_tvb_work: AtomicU64,
     sksm_pb_token: AtomicU64,
     sksm_pblock_cpu: [AtomicU64; MAX_QIDS as usize],
+    last_m5_render_diag: [AtomicU64; 8],
 
     #[pin]
     init_store: Mutex<Option<OwnedInitData>>,
@@ -789,6 +793,7 @@ impl Firmware {
                 sksm_tvb_work: AtomicU64::new(0),
                 sksm_pb_token: AtomicU64::new(1),
                 sksm_pblock_cpu: [const { AtomicU64::new(0) }; MAX_QIDS as usize],
+                last_m5_render_diag: [const { AtomicU64::new(0) }; 8],
                 init_store <- new_mutex!(None),
                 classic_boot_graph <- new_mutex!(None),
                 classic_comp_pool <- new_mutex!(None),
@@ -3383,10 +3388,90 @@ impl Firmware {
         }
     }
 
+    pub(crate) fn note_m5_render_diag(
+        &self,
+        p: &kernel::uapi::drm_aurora_pkt_render,
+        usc_base: u64,
+    ) {
+        let geom = ((p.width_px as u64) << 48)
+            | ((p.height_px as u64) << 32)
+            | ((p.layers as u64) << 16)
+            | (p.samples as u64);
+        self.last_m5_render_diag[0].store(geom, Ordering::Relaxed);
+        self.last_m5_render_diag[1].store(p.render_flags as u64, Ordering::Relaxed);
+        self.last_m5_render_diag[2].store(p.vdm_ctrl_stream_base, Ordering::Relaxed);
+        self.last_m5_render_diag[3].store(
+            usc_base.wrapping_add((p.bg.usc_offset & !7) as u64),
+            Ordering::Relaxed,
+        );
+        self.last_m5_render_diag[4].store(
+            usc_base.wrapping_add((p.eot.usc_offset & !7) as u64),
+            Ordering::Relaxed,
+        );
+        self.last_m5_render_diag[5].store(p.isp_scissor_base, Ordering::Relaxed);
+        self.last_m5_render_diag[6].store(p.isp_dbias_base, Ordering::Relaxed);
+        self.last_m5_render_diag[7].store(p.zls_ctrl, Ordering::Relaxed);
+    }
+
+    pub(crate) fn log_kick_timeout(
+        &self,
+        site: &str,
+        qid: u32,
+        asid: u32,
+        in_flight: u32,
+        wait_ms: u32,
+    ) {
+        if !self.raw_dev.is_null() {
+            // SAFETY: `raw_dev` is live for `Firmware` lifetime.
+            let dev: &kernel::device::Device =
+                unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+            dev_warn!(
+                dev,
+                "kick timeout site={} qid={} asid={} in_flight={} wait_ms={} healthy={} rgen={}\n",
+                site,
+                qid,
+                asid,
+                in_flight,
+                wait_ms,
+                self.healthy.load(Ordering::Acquire),
+                self.reset_gen.load(Ordering::Acquire),
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn log_sksm_quarantine(
+        &self,
+        kind: &str,
+        qid: u32,
+        asid: u32,
+        drained: bool,
+        submitted: u64,
+        prod: u32,
+        done: u32,
+    ) {
+        if !self.raw_dev.is_null() {
+            // SAFETY: `raw_dev` is live for `Firmware` lifetime.
+            let dev: &kernel::device::Device =
+                unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+            dev_warn!(
+                dev,
+                "quarantining SKSM {} qid={} asid={} drained={} submitted={} prod={} done={}\n",
+                kind,
+                qid,
+                asid,
+                drained,
+                submitted,
+                prod,
+                done,
+            );
+        }
+    }
+
     /// Copy every active SKSM queue's live `producer (+0x40)` to `recovery_target (+0x50)`
     /// while firmware is parked in recovery `phase == 1`, before acknowledging `phase = 2`.
-    fn publish_sksm_recovery_targets(&self) {
-        let mut updated = false;
+    fn publish_sksm_recovery_targets(&self) -> u32 {
+        let mut updated = 0u32;
         for slot in self.sksm_pblock_cpu.iter() {
             let ptr = slot.load(Ordering::Acquire) as usize as *mut u8;
             if ptr.is_null() {
@@ -3399,11 +3484,12 @@ impl Firmware {
                 core::ptr::write_volatile(ptr.add(0x50).cast::<u32>(), prod);
             }
             shim::clean_range_nodsb(ptr, 0x80);
-            updated = true;
+            updated += 1;
         }
-        if updated {
+        if updated > 0 {
             shim::dsb_sy();
         }
+        updated
     }
 
     /// Execute the firmware fault/halt recovery handshake (`1 -> 2 -> 3 -> 0`) on:
@@ -3488,10 +3574,26 @@ impl Firmware {
                                 u64::from_le(core::ptr::read_volatile(sb.add(0x18).cast::<u64>())),
                             )
                         };
+                        let geom = self.last_m5_render_diag[0].load(Ordering::Relaxed);
                         dev_warn!(
                             dev,
                             "M5 HAL300 recovery gen={} blamed_qid={} asid={} unit={:#x} {} L{} rsn={} va={:#x} rec_rsn={} walked={} slot_word={:#x} slot_mask={:#x} detail={:#x} fault_info={:#x}\n",
                             fw_gen, blamed_qid, fault_asid, fault_unit, fault_rw, fault_level, fault_reason, fault_va, reason, walked, slot_w, slot_mask, detail, finfo,
+                        );
+                        dev_warn!(
+                            dev,
+                            "M5 last render: {}x{} L={} S={} flags={:#x} vdm={:#x} bg={:#x} eot={:#x} scis={:#x} dbias={:#x} zls={:#x}\n",
+                            (geom >> 48) & 0xffff,
+                            (geom >> 32) & 0xffff,
+                            (geom >> 16) & 0xffff,
+                            geom & 0xffff,
+                            self.last_m5_render_diag[1].load(Ordering::Relaxed),
+                            self.last_m5_render_diag[2].load(Ordering::Relaxed),
+                            self.last_m5_render_diag[3].load(Ordering::Relaxed),
+                            self.last_m5_render_diag[4].load(Ordering::Relaxed),
+                            self.last_m5_render_diag[5].load(Ordering::Relaxed),
+                            self.last_m5_render_diag[6].load(Ordering::Relaxed),
+                            self.last_m5_render_diag[7].load(Ordering::Relaxed),
                         );
                     } else {
                         dev_warn!(
@@ -3514,9 +3616,11 @@ impl Firmware {
                 /* On SKSM (G17P HAL200 & M5 HAL300), publish PointerBlock[+0x50] = producer
                  * on all retained queues BEFORE acknowledging phase = 2 so firmware drops
                  * interrupted work instead of replaying it (G17P) or stalling in phase 2 (M5). */
-                if !is_classic {
-                    self.publish_sksm_recovery_targets();
-                }
+                let updated_pblocks = if !is_classic {
+                    self.publish_sksm_recovery_targets()
+                } else {
+                    0
+                };
 
                 /* Step 2: Complete the full firmware halt/cleanup/resume handshake
                  * (`phase 2 -> wait phase 3 -> phase 0`) BEFORE waking callers by
@@ -3554,11 +3658,55 @@ impl Firmware {
                         // SAFETY: `raw_dev` is live for `Firmware` lifetime.
                         let dev: &kernel::device::Device =
                             unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+                        let (hrec, prog) = if is_m5 {
+                            // SAFETY: `status_b + 0x4af0..0x4b10` lies inside `priv_cluster`.
+                            unsafe {
+                                let p = priv_cpu.add(0x340 + 0x4af0);
+                                shim::flush_inval_range(p, 64);
+                                (
+                                    u32::from_le(core::ptr::read_volatile(p.cast::<u32>())),
+                                    u32::from_le(core::ptr::read_volatile(p.add(0x10).cast::<u32>())),
+                                )
+                            }
+                        } else {
+                            (0, 0)
+                        };
+                        let (pb_done, pb_read, pb_prod, pb_tgt) =
+                            if !is_classic && blamed_qid >= 0 && (blamed_qid as u32) < MAX_QIDS {
+                                let pb = self.sksm_pblock_cpu[blamed_qid as usize]
+                                    .load(Ordering::Acquire)
+                                    as usize as *mut u8;
+                                if !pb.is_null() {
+                                    shim::flush_inval_range(pb, 0x80);
+                                    // SAFETY: `pb` points to a retained 0x80-byte coherent PointerBlock.
+                                    unsafe {
+                                        (
+                                            u32::from_le(core::ptr::read_volatile(pb.cast::<u32>())),
+                                            u32::from_le(core::ptr::read_volatile(pb.add(0x20).cast::<u32>())),
+                                            u32::from_le(core::ptr::read_volatile(pb.add(0x40).cast::<u32>())),
+                                            u32::from_le(core::ptr::read_volatile(pb.add(0x50).cast::<u32>())),
+                                        )
+                                    }
+                                } else {
+                                    (u32::MAX, u32::MAX, u32::MAX, u32::MAX)
+                                }
+                            } else {
+                                (0, 0, 0, 0)
+                            };
                         dev_err!(
                             dev,
-                            "{} GPU recovery timed out waiting for phase 3 (phase={})\n",
+                            "{} GPU recovery timed out waiting for phase 3 (phase={} host_rec={} prog={:#x} kicks={} pblocks={} blamed={} pb=[done={} rd={} prod={} tgt={}])\n",
                             kind,
                             cur,
+                            hrec,
+                            prog,
+                            self.kick_in_flight.load(Ordering::Acquire),
+                            updated_pblocks,
+                            blamed_qid,
+                            pb_done,
+                            pb_read,
+                            pb_prod,
+                            pb_tgt,
                         );
                     }
                     self.reset_generation()
@@ -3771,6 +3919,9 @@ impl Firmware {
                     submitted: 0,
                     stamp_base: 0,
                     last_target: 0,
+                    slot_target: [0; crate::vm::CLASSIC_RENDER_SLOTS],
+                    slot_ta_head: [0; crate::vm::CLASSIC_RENDER_SLOTS],
+                    slot_fs_head: [0; crate::vm::CLASSIC_RENDER_SLOTS],
                     registered: false,
                     pool: None,
                 },

@@ -329,7 +329,7 @@ mod tests {
             2,
             1,
             0,
-            None,
+            &[],
             0xffff_fc20_0010_0000,
             0x71_0008_0000,
             0xffff_fc20_0020_0000,
@@ -346,7 +346,7 @@ mod tests {
         ]);
         assert_eq!(ta_ev, 0);
 
-        /* M5 TA with same-pair prior-FS dependency must encode class 2 + implicit parent class 1 = 0x6 */
+        /* M5 TA with same-pair prior-FS + cross-engine compute deps: class 2 + class 2 + parent class 1 = 0x1a */
         cmd::encode_sksm_render_kick_entry(
             &mut ke,
             true,
@@ -355,7 +355,7 @@ mod tests {
             2,
             2,
             1,
-            Some((1, 1, 2)),
+            &[(1, 1, 2), (2, 7, 2)],
             0xffff_fc20_0010_0000,
             0x71_0008_0000,
             0xffff_fc20_0020_0000,
@@ -365,7 +365,7 @@ mod tests {
         let ta_dep2 = u64::from_le_bytes([
             ke[0x180], ke[0x181], ke[0x182], ke[0x183], ke[0x184], ke[0x185], ke[0x186], ke[0x187],
         ]);
-        assert_eq!(ta_dep2, 0x6);
+        assert_eq!(ta_dep2, 0x1a);
 
         cmd::encode_sksm_render_kick_entry(
             &mut ke,
@@ -375,12 +375,12 @@ mod tests {
             2,
             1,
             0,
-            Some((0, 1, 1)),
+            &[(0, 1, 1)],
             0xffff_fc20_0010_4000,
             0x71_0008_4000,
             0xffff_fc20_0020_0080,
             0,
-            [Some((0xa0, 88)), Some((0x7c0, 17)), Some((0xee0, 24)), Some((0x1600, 12))],
+            [Some((0xa0, 86)), Some((0x7c0, 17)), Some((0xee0, 24)), Some((0x1600, 12))],
         );
         /* M5 FS: own TA dep (1) + implicit parent (3 << 2) = 0xd */
         let fs_dep = u64::from_le_bytes([
@@ -479,6 +479,21 @@ mod tests {
                 assert_eq!(seg_ctrl, 0x0020_0440);
                 assert_ne!(gtp1, 0);
             }
+            let n_fs = u32::from_le_bytes([fs[0x7a8], fs[0x7a9], fs[0x7aa], fs[0x7ab]]) as usize;
+            let mut has_160a8 = false;
+            let mut first_16068 = 0u64;
+            for i in 0..n_fs {
+                let off = 0xa0 + i * 12;
+                let reg = u32::from_le_bytes([fs[off], fs[off + 1], fs[off + 2], fs[off + 3]]);
+                let val = u64::from_le_bytes([
+                    fs[off + 4], fs[off + 5], fs[off + 6], fs[off + 7],
+                    fs[off + 8], fs[off + 9], fs[off + 10], fs[off + 11],
+                ]);
+                if reg == 0x160a8 { has_160a8 = true; }
+                if reg == 0x16068 && first_16068 == 0 { first_16068 = val; }
+            }
+            assert!(!has_160a8);
+            assert_eq!(first_16068 & 0xffff_ffff, 0x0003_717f);
             /* Stencil clear base | 0x300 in fs + 0x1fa8 */
             let zs = u64::from_le_bytes([
                 fs[0x1fa8], fs[0x1fa9], fs[0x1faa], fs[0x1fab],

@@ -204,6 +204,8 @@ pub(crate) struct Vm {
     status_vmap: kernel::drm::gem::shmem::VMapOwned<gem::AuroraGemData, PAGE_SIZE>,
     owner_file: *mut bindings::drm_file,
     fence_ctx: FenceContexts,
+    active_queues: AtomicU32,
+    quarantined: AtomicBool,
     classic_compute_mapped: AtomicBool,
     classic_render_mapped_pair: AtomicU32,
     #[pin]
@@ -285,6 +287,8 @@ impl Vm {
                 status_vmap,
                 owner_file,
                 fence_ctx,
+                active_queues: AtomicU32::new(0),
+                quarantined: AtomicBool::new(false),
                 classic_compute_mapped: AtomicBool::new(false),
                 classic_render_mapped_pair: AtomicU32::new(u32::MAX),
                 classic_render_pipe <- new_mutex!(None),
@@ -303,6 +307,45 @@ impl Vm {
         };
         crate::shim::vma_allow(vm.status_bo.as_raw(), owner_file)?;
         Ok(vm)
+    }
+
+    #[inline]
+    pub(crate) fn note_queue_attached(&self) {
+        self.active_queues.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Detach a queue from this VM. If any queue quarantined this VM because its firmware
+    /// graph could not drain/release cleanly, remap all user VA mappings to the device scratch
+    /// page once the last active queue detaches so all user shmem BOs are freed immediately
+    /// while `TTB0[asid]` and internal kernel-hole PTEs stay valid for firmware.
+    pub(crate) fn note_queue_detached(&self, quarantine_vm: bool) {
+        if quarantine_vm {
+            self.quarantined.store(true, Ordering::Release);
+        }
+        let prev = self.active_queues.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 && self.quarantined.load(Ordering::Acquire) {
+            self.evict_user_mappings_to_scratch();
+        }
+    }
+
+    pub(crate) fn evict_user_mappings_to_scratch(&self) {
+        let rw = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ
+            | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE;
+        let evicted = {
+            let mut g = self.inner.lock();
+            let old = core::mem::take(&mut g.mappings);
+            for m in old.iter() {
+                let _ = g.pt.map_user_range(m.va, self.uat.scratch_page_dma, m.size, rw, true);
+            }
+            if !old.is_empty() {
+                g.pt.clean_all();
+            }
+            old
+        };
+        if !evicted.is_empty() {
+            self.uat.tlbi_asid(self.asid);
+            drop(evicted);
+        }
     }
 
     pub(crate) fn new_signaled_fence(&self) -> Result<Fence> {
@@ -921,16 +964,21 @@ impl Vm {
     /// Always emits `InitBM` on first use, after GPU recovery (`reset_gen` change), or whenever a
     /// different VM takes over this render pipe pair (`vm_id` change).
     #[inline]
-    pub(crate) fn classic_render_acquire(rp: &ClassicRenderPool, vm_id: u32) -> ClassicRenderAcquire {
+    pub(crate) fn classic_render_acquire(
+        rp: &ClassicRenderPool,
+        vm_id: u32,
+        rslot: usize,
+    ) -> (ClassicRenderAcquire, bool) {
         let cur_rgen = rp.fw.reset_generation();
         let prev_rgen = rp.last_reset_gen.swap(cur_rgen, Ordering::AcqRel);
         let prev_vm = rp.last_vm_id.swap(vm_id, Ordering::AcqRel);
-        if cur_rgen != prev_rgen {
+        let reset_changed = cur_rgen != prev_rgen;
+        if reset_changed {
             Self::scrub_classic_render_slots(rp);
         }
         let prev = rp.uma_submitted.fetch_add(2, Ordering::Relaxed);
         let sub = prev + 2;
-        let init_buffer = prev == 0 || cur_rgen != prev_rgen || prev_vm != vm_id;
+        let init_buffer = prev == 0 || reset_changed || prev_vm != vm_id;
         if init_buffer {
             /* Reset uncached PB block-ring & counter before InitBM (never touch firmware-owned
              * `pb_mgr_fw` or `uma_desc_fw` once exposed). */
@@ -954,29 +1002,32 @@ impl Vm {
         rp.uma_submitted_fw.clean_range(0, 64);
         shim::dsb_sy();
 
-        let sidx = ((prev / 2) as usize) % CLASSIC_RENDER_SLOTS;
+        let sidx = rslot % CLASSIC_RENDER_SLOTS;
         let sl = &rp.slots[sidx];
-        ClassicRenderAcquire {
-            uma_mgr_fw: rp.uma_desc_fw.gpu_va,
-            uma_aux_fw: [rp.uma_aux_fw.gpu_va + 0x100, rp.uma_aux_fw.gpu_va + 0x200],
-            uma_gpu: R_AUX_GVA,
-            pb_mgr_fw: rp.pb_mgr_fw.gpu_va,
-            pb_init_blocks: PB_HEAP_BLOCKS,
-            parameter_id: rp.parameter_id,
-            uma_submitted: sub,
-            init_buffer,
-            scene_cpu: sl.scene_fw.cpu,
-            scene_fw: sl.scene_fw.gpu_va,
-            tpc_gva: sl.tpc_gva,
-            tpc_fw: sl.tpc_fw,
-            tilemap_gva: sl.tilemap_gva,
-            heap_gva: sl.heap_gva,
-            scene_user_gva: sl.scene_user_gva,
-            scene_list_gva: sl.scene_list_gva,
-            scratch_fw: sl.scene_user_fw.gpu_va,
-            pre_gva: sl.pre_gva,
-            aux_gva: sl.aux_gva,
-        }
+        (
+            ClassicRenderAcquire {
+                uma_mgr_fw: rp.uma_desc_fw.gpu_va,
+                uma_aux_fw: [rp.uma_aux_fw.gpu_va + 0x100, rp.uma_aux_fw.gpu_va + 0x200],
+                uma_gpu: R_AUX_GVA,
+                pb_mgr_fw: rp.pb_mgr_fw.gpu_va,
+                pb_init_blocks: PB_HEAP_BLOCKS,
+                parameter_id: rp.parameter_id,
+                uma_submitted: sub,
+                init_buffer,
+                scene_cpu: sl.scene_fw.cpu,
+                scene_fw: sl.scene_fw.gpu_va,
+                tpc_gva: sl.tpc_gva,
+                tpc_fw: sl.tpc_fw,
+                tilemap_gva: sl.tilemap_gva,
+                heap_gva: sl.heap_gva,
+                scene_user_gva: sl.scene_user_gva,
+                scene_list_gva: sl.scene_list_gva,
+                scratch_fw: sl.scene_user_fw.gpu_va,
+                pre_gva: sl.pre_gva,
+                aux_gva: sl.aux_gva,
+            },
+            reset_changed,
+        )
     }
 
     fn create_classic_render_pool(

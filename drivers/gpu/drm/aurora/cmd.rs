@@ -503,6 +503,7 @@ pub(crate) fn encode_sksm_kick_entry(
     prio: u8,
     ts: u64,
     parent_ts: u64,
+    extra_deps: &[(u32, u64, u64)],
     desc_fw_va: u64,
     desc_low_va: u64,
     queue_va: u64,
@@ -515,12 +516,30 @@ pub(crate) fn encode_sksm_kick_entry(
     put_u64(dst, 0x000, header);
     put_u64(dst, 0x010, desc_fw_va);
     put_u64(dst, 0x018, queue_va);
-    let dep_ctrl = 1u64
+
+    let mut dep_count: u32 = 0;
+    let mut dep_types: u64 = 0;
+    for &(dep_qid, dep_ts, m5_class) in extra_deps.iter().take(30) {
+        put_u64(dst, 0x028 + (dep_count as usize) * 8, dep_ts | ((dep_qid as u64) << 40));
+        if is_m5 {
+            dep_types |= (m5_class & 3) << (dep_count * 2);
+        }
+        dep_count += 1;
+    }
+    /* Implicit same-queue parent always last */
+    put_u64(dst, 0x028 + (dep_count as usize) * 8, parent_ts | ((qid as u64) << 40));
+    if is_m5 {
+        let ptype: u64 = if parent_ts == 0 { 2 } else { 1 };
+        dep_types |= ptype << (dep_count * 2);
+    }
+    dep_count += 1;
+
+    let dep_mask = (1u64 << dep_count) - 1;
+    let dep_ctrl = dep_mask
         | ((qos_slot as u64) << 32)
         | ((SKSM_COMPUTE_QOS_CLASS as u64) << 40)
         | (0xffffu64 << 48);
     put_u64(dst, 0x020, dep_ctrl);
-    put_u64(dst, 0x028, parent_ts | ((qid as u64) << 40));
 
     if is_m5 {
         put_u64(dst, 0x138, 1u64 << (context_id & 63));
@@ -535,8 +554,7 @@ pub(crate) fn encode_sksm_kick_entry(
     put_u64(dst, 0x158, r1);
     put_u64(dst, 0x178, 0x003f_ffff_ffff_ffff);
     if is_m5 {
-        let dep_type: u64 = if parent_ts == 0 { 2 } else { 1 };
-        put_u64(dst, 0x180, dep_type);
+        put_u64(dst, 0x180, dep_types);
     }
 }
 
@@ -2194,7 +2212,7 @@ pub(crate) fn encode_sksm_render_kick_entry(
     prio: u8,
     ts: u64,
     parent_ts: u64,
-    extra_dep: Option<(u32, u64, u64)>,
+    extra_deps: &[(u32, u64, u64)],
     desc_fw_va: u64,
     desc_low_va: u64,
     queue_va: u64,
@@ -2209,7 +2227,7 @@ pub(crate) fn encode_sksm_render_kick_entry(
 
     let mut dep_count: u32 = 0;
     let mut dep_types: u64 = 0;
-    if let Some((dep_qid, dep_ts, m5_class)) = extra_dep {
+    for &(dep_qid, dep_ts, m5_class) in extra_deps.iter().take(30) {
         put_u64(dst, 0x028 + (dep_count as usize) * 8, dep_ts | ((dep_qid as u64) << 40));
         if is_m5 {
             dep_types |= (m5_class & 3) << (dep_count * 2);
@@ -2912,7 +2930,7 @@ pub(crate) fn encode_sksm_render_m5(
         | (u64::from(p.depth_base != 0 && ((p.zls_ctrl & (1 << 15)) != 0 || (p.zls_ctrl & (1 << 19)) == 0)) << 18)
         | (u64::from(p.stencil_base != 0 && ((p.zls_ctrl & (1 << 14)) != 0 || (p.zls_ctrl & (1 << 18)) == 0)) << 19);
 
-    let m5_tile_state: u64 = 0x20_0003_6011
+    let m5_tile_state: u64 = 0x20_0003_717f
         | ((d.tiles_x - 1) << 42)
         | ((d.tiles_y - 1) << 52)
         | ((d.utile_config & 0xf000) << 26)
@@ -3128,7 +3146,6 @@ pub(crate) fn encode_sksm_render_m5(
         rw.push(0x16461, a.aux_fb_va);
         rw.push(0x16090, a.aux_fb_va);
         rw.push(0x101e9, 0x1c);
-        rw.push(0x160a8, 0);
         rw.push(0x16068, m5_tile_state);
         rw.push(0x1a0a9, 0);
         rw.push(0x1a0b1, 0);
@@ -3153,7 +3170,6 @@ pub(crate) fn encode_sksm_render_m5(
         rw.push(0x01731, 1);
         rw.push(0x0a741, 0);
         rw.push(0x16020, 1);
-        rw.push(0x160a8, 0x20);
         rw.push(0x16068, 0x4_0000);
         rw.count
     };
@@ -3258,7 +3274,8 @@ pub(crate) fn encode_sksm_render_m5(
     put_u64(fs, 0x048, p.ppp_multisamplectl);
     put_u32(fs, 0x050, 1u32 << d.samples_log2);
     put_u32(fs, 0x054, d.macro_size as u32);
-    put_u64(fs, 0x068, (p.isp_merge_upper_x as u64) | ((p.isp_merge_upper_y as u64) << 32));
+    put_u64(fs, 0x060, p.isp_merge_upper_x as u64);
+    put_u64(fs, 0x068, p.isp_merge_upper_y as u64);
     put_u32(fs, 0x078, (d.tiles_x * d.tiles_y) as u32);
     put_u16(fs, 0x080, (n_f0 - 4) as u16);
     put_u16(fs, 0x082, (n_f0 - 2) as u16);

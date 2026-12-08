@@ -1263,6 +1263,9 @@ struct QueueInner {
     sksm_compute: Option<KBox<SksmComputeGraph>>,
     sksm_render: Option<KBox<SksmRenderGraph>>,
     last_was_compute: bool,
+    last_comp_kick: Option<(u32, u64)>,
+    last_fs_kick: Option<(u32, u64)>,
+    last_sksm_reset_gen: u64,
     last_flush_id: Option<u32>,
     last_render_seq: u64,
     last_compute_seq: u64,
@@ -1438,6 +1441,9 @@ impl Queue {
                     sksm_compute: None,
                     sksm_render: None,
                     last_was_compute: true,
+                    last_comp_kick: None,
+                    last_fs_kick: None,
+                    last_sksm_reset_gen: 0,
                     last_flush_id: None,
                     last_render_seq: 0,
                     last_compute_seq: 0,
@@ -1456,6 +1462,7 @@ impl Queue {
                 return Err(e);
             }
         };
+        q.vm.note_queue_attached();
         crate::shim::vma_allow(q.ring_bo.as_raw(), owner_file)?;
         crate::shim::vma_allow(q.progress_bo.as_raw(), owner_file)?;
         q.fw.register_slot(event_id, q.stamp_slot.clone(), user_stamp_cpu);
@@ -1645,6 +1652,13 @@ impl Queue {
                 return Err(Error::from_errno(ret as i32));
             }
             if ret == 0 {
+                self.fw.log_kick_timeout(
+                    "in_sync",
+                    self.qid,
+                    self.vm.asid,
+                    self.stamp_slot.in_flight() as u32,
+                    wait_ms,
+                );
                 return Err(ETIMEDOUT);
             }
         }
@@ -1693,25 +1707,15 @@ impl Queue {
         let is_g15_abi = self.spec.is_classic_g15();
 
         for cmd in cmds.iter() {
-            let _kick_guard = match self.fw.enter_kick_gate() {
-                Ok(guard) => guard,
-                Err(e) => {
-                    if !self.fw.is_healthy() {
-                        self.stamp_slot.abort_all(EIO);
-                        self.render_stamp_slot.abort_all(EIO);
-                        if self.spec.is_classic() {
-                            self.vm.abort_classic_render_slot(EIO);
-                        }
-                    }
-                    return Err(e);
-                }
-            };
             if !self.fw.is_healthy() {
                 self.stamp_slot.abort_all(EIO);
                 self.render_stamp_slot.abort_all(EIO);
                 if self.spec.is_classic() {
                     self.vm.abort_classic_render_slot(EIO);
                 }
+                return Err(EIO);
+            }
+            if self.vm.is_faulted() {
                 return Err(EIO);
             }
             let is_compute = cmd.pkt_type == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
@@ -1736,7 +1740,9 @@ impl Queue {
                 }
             }
 
-            /* Backpressure: keep 1 guard slot on Classic so firmware finishes fw_stamp before reuse */
+            /* Backpressure (run BEFORE enter_kick_gate so blocked waits never hold kick_in_flight
+             * across firmware recovery). Keep 2 guard slots on Classic render so firmware finishes
+             * TA notifier & FS retirement before any pass slot can be reused. */
             {
                 let (slot_ref, cap): (&StampSlot, usize) = if self.spec.is_classic() {
                     if is_compute {
@@ -1744,7 +1750,7 @@ impl Queue {
                     } else {
                         (
                             classic_ren_slot.as_deref().ok_or(ENODEV)?,
-                            CLASSIC_RENDER_SLOTS.saturating_sub(1).max(1),
+                            CLASSIC_RENDER_SLOTS.saturating_sub(2).max(1),
                         )
                     }
                 } else if is_compute {
@@ -1771,6 +1777,15 @@ impl Queue {
                             )
                         };
                         if ret <= 0 {
+                            if ret == 0 {
+                                self.fw.log_kick_timeout(
+                                    "backpressure",
+                                    self.qid,
+                                    self.vm.asid,
+                                    slot_ref.in_flight() as u32,
+                                    wait_ms,
+                                );
+                            }
                             return Err(if ret < 0 { Error::from_errno(ret as i32) } else { ETIMEDOUT });
                         }
                     } else {
@@ -1779,28 +1794,45 @@ impl Queue {
                 }
             }
 
+            /* Classic cross-VM waits also run before enter_kick_gate so recovery never stalls on them. */
+            if self.spec.is_classic() {
+                if is_compute {
+                    self.fw.classic_wait_before_compute(self.vm.id, wait_ms)?;
+                } else {
+                    self.fw.classic_wait_before_render(self.vm.id, wait_ms)?;
+                }
+            }
+
+            let _kick_guard = match self.fw.enter_kick_gate() {
+                Ok(guard) => guard,
+                Err(e) => {
+                    if !self.fw.is_healthy() {
+                        self.stamp_slot.abort_all(EIO);
+                        self.render_stamp_slot.abort_all(EIO);
+                        if self.spec.is_classic() {
+                            self.vm.abort_classic_render_slot(EIO);
+                        }
+                    }
+                    return Err(e);
+                }
+            };
+            if !self.fw.is_healthy() {
+                self.stamp_slot.abort_all(EIO);
+                self.render_stamp_slot.abort_all(EIO);
+                if self.spec.is_classic() {
+                    self.vm.abort_classic_render_slot(EIO);
+                }
+                return Err(EIO);
+            }
+            if self.vm.is_faulted() {
+                return Err(EIO);
+            }
+
             g.work_cursor = g.work_cursor.wrapping_add(1);
             g.kick_seq = g.kick_seq.wrapping_add(1);
             let kick_id = g.kick_seq;
 
             let fence = if is_compute {
-                if !self.spec.is_classic() && cmd.compute.prior_render != 0 {
-                    if let Some(rf) = self.render_stamp_slot.latest_pending() {
-                        if !shim::fence_is_signaled(rf.raw()) {
-                            // SAFETY: `rf.raw()` is a live referenced `struct dma_fence`.
-                            let ret = unsafe {
-                                bindings::dma_fence_wait_timeout(
-                                    rf.raw(),
-                                    true,
-                                    bindings::__msecs_to_jiffies(wait_ms) as isize,
-                                )
-                            };
-                            if ret <= 0 {
-                                return Err(if ret < 0 { Error::from_errno(ret as i32) } else { ETIMEDOUT });
-                            }
-                        }
-                    }
-                }
                 if !self.spec.is_classic() && g.sksm_compute.is_none() {
                     g.sksm_compute = Some(SksmComputeGraph::checkout_or_create(
                         ddev,
@@ -1813,7 +1845,6 @@ impl Queue {
                 }
                 let ts_writes = self.resolve_timestamps(cmd, true)?;
                 if self.spec.is_classic() {
-                    self.fw.classic_wait_before_compute(self.vm.id, wait_ms)?;
                     let pool = self.vm.commit_classic_compute_pool(&self.fw)?;
                     let (fence, stamp_val) =
                         self.stamp_slot.push_full(cmd.seq, true, core::ptr::null_mut(), ts_writes)?;
@@ -1970,8 +2001,20 @@ impl Queue {
                     let (fence, stamp_val) =
                         self.stamp_slot.push_full(cmd.seq, true, core::ptr::null_mut(), ts_writes)?;
                     /* SKSM Compute (G17P HAL200 / M5 HAL300) */
-                    let sc: &mut SksmComputeGraph = &mut **g.sksm_compute.as_mut().ok_or(ENODEV)?;
                     let cur_rgen = self.fw.reset_generation();
+                    if g.last_sksm_reset_gen != cur_rgen {
+                        g.last_sksm_reset_gen = cur_rgen;
+                        g.last_comp_kick = None;
+                        g.last_fs_kick = None;
+                    }
+                    let comp_prior_render = if cmd.compute.prior_render != 0
+                        && self.render_stamp_slot.in_flight() > 0
+                    {
+                        g.last_fs_kick.map(|(fqid, fts)| (fqid, fts, 2u64))
+                    } else {
+                        None
+                    };
+                    let sc: &mut SksmComputeGraph = &mut **g.sksm_compute.as_mut().ok_or(ENODEV)?;
                     if sc.last_reset_gen != cur_rgen {
                         sc.last_reset_gen = cur_rgen;
                         sc.needs_reconfig = true;
@@ -2040,6 +2083,13 @@ impl Queue {
                             fsleep(Delta::from_micros(1000));
                         }
                         if !ok {
+                            self.fw.log_kick_timeout(
+                                "m5_comp_install",
+                                self.qid,
+                                self.vm.asid,
+                                self.stamp_slot.in_flight() as u32,
+                                500,
+                            );
                             return Err(ETIMEDOUT);
                         }
                         sc.m5_installed = true;
@@ -2124,6 +2174,13 @@ impl Queue {
                     sc.descriptors.clean_range_nodsb(desc_off, 0x1000);
 
                     /* Write 0x200-byte KickEntry at kick_ring[kick_ts & 0xff] */
+                    let mut comp_deps: [(u32, u64, u64); 1] = [(0, 0, 0)];
+                    let comp_deps_len = if let Some(dep) = comp_prior_render {
+                        comp_deps[0] = dep;
+                        1
+                    } else {
+                        0
+                    };
                     let ke_off = ((kick_ts & 0xff) as usize) * 0x200;
                     // SAFETY: `ke_off + 0x200 <= 0x20000`.
                     unsafe {
@@ -2134,6 +2191,7 @@ impl Queue {
                             prio,
                             kick_ts,
                             prev_ts,
+                            &comp_deps[..comp_deps_len],
                             desc_fw_va,
                             desc_low_va,
                             sc.graph.gpu_va,
@@ -2293,12 +2351,12 @@ impl Queue {
                             }
                         }
                     }
+                    g.last_comp_kick = Some((self.qid, kick_ts));
                     g.last_compute_seq = cmd.seq;
                     g.last_was_compute = true;
                     fence
                 }
             } else if self.spec.is_classic() {
-                self.fw.classic_wait_before_render(self.vm.id, wait_ms)?;
                 let comp_bar = if self.stamp_slot.in_flight() > 0 {
                     g.classic_comp.as_ref().and_then(|cp| {
                         if cp.submitted > 0 {
@@ -2315,22 +2373,82 @@ impl Queue {
                 let st = (*rp_guard).as_mut().ok_or(ENODEV)?;
                 st.stamp_slot.drain_retired_timestamps();
                 let render_in_flight = st.stamp_slot.in_flight() > 0;
-                let acq = Vm::classic_render_acquire(
+                let rslot = (st.pipe.submitted as usize) % CLASSIC_RENDER_SLOTS;
+
+                /* Classic 27.2 slot retirement guard: `FS`'s own-TA barrier waits on `ta_fw_stamp`,
+                 * NOT `ta_user_stamp` (which RTKit's TA notifier service writes asynchronously from
+                 * `ta_work + 0x878`). Never overwrite or zero `rwork[rslot]` / `scene[rslot]` until
+                 * BOTH TA & FS user stamps AND TA & FS ring READ pointers have passed the previous
+                 * occupant of `rslot`. */
+                let prev_slot_target = st.pipe.slot_target[rslot];
+                if prev_slot_target != 0 && self.fw.is_healthy() {
+                    let prev_ta_head = st.pipe.slot_ta_head[rslot];
+                    let prev_fs_head = st.pipe.slot_fs_head[rslot];
+                    let rg_cpu = st.pipe.rgraph.cpu;
+                    let mut retired = false;
+                    for iter in 0..10_200u32 {
+                        if !self.fw.is_healthy() {
+                            break;
+                        }
+                        // SAFETY: offsets lie within `rgraph` (`CL_R_GRAPH_BYTES`).
+                        let (ta_st, fs_st, ta_rd, fs_rd) = unsafe {
+                            shim::flush_inval_range(rg_cpu.add(CL_R_TA_USER_STAMP_OFF), 64);
+                            shim::flush_inval_range(rg_cpu.add(CL_R_FS_USER_STAMP_OFF), 64);
+                            shim::flush_inval_range(rg_cpu.add(CL_R_TA_QSTATE_OFF), 0x60);
+                            shim::flush_inval_range(rg_cpu.add(CL_R_FS_QSTATE_OFF), 0x60);
+                            (
+                                u32::from_le(core::ptr::read_volatile(
+                                    rg_cpu.add(CL_R_TA_USER_STAMP_OFF).cast::<u32>(),
+                                )),
+                                u32::from_le(core::ptr::read_volatile(
+                                    rg_cpu.add(CL_R_FS_USER_STAMP_OFF).cast::<u32>(),
+                                )),
+                                u32::from_le(core::ptr::read_volatile(
+                                    rg_cpu.add(CL_R_TA_QSTATE_OFF + 0x30).cast::<u32>(),
+                                )),
+                                u32::from_le(core::ptr::read_volatile(
+                                    rg_cpu.add(CL_R_FS_QSTATE_OFF + 0x30).cast::<u32>(),
+                                )),
+                            )
+                        };
+                        let ta_done = ta_st.wrapping_sub(prev_slot_target) < 0x8000_0000;
+                        let fs_done = fs_st.wrapping_sub(prev_slot_target) < 0x8000_0000;
+                        let ta_ring_done = (ta_rd.wrapping_sub(prev_ta_head) & 0xff) < 0x80;
+                        let fs_ring_done = (fs_rd.wrapping_sub(prev_fs_head) & 0xff) < 0x80;
+                        if ta_done && fs_done && ta_ring_done && fs_ring_done {
+                            retired = true;
+                            break;
+                        }
+                        if iter < 200 {
+                            core::hint::spin_loop();
+                        } else {
+                            fsleep(Delta::from_micros(50));
+                        }
+                    }
+                    if !retired && !self.fw.is_healthy() {
+                        return Err(EIO);
+                    }
+                }
+
+                let (fence, stamp_val) =
+                    st.stamp_slot.push_full(cmd.seq, false, g.progress_vmap_ptr, ts_writes)?;
+                let (acq, reset_changed) = Vm::classic_render_acquire(
                     st.pipe.pool.as_deref().ok_or(ENODEV)?,
                     self.vm.id,
+                    rslot,
                 );
                 st.last_render_had_initbm = acq.init_buffer;
                 let geo = ClassicGeometry::new(&cmd.render, acq.heap_gva, self.num_clusters, self.spec.gpu_gen);
-                let (fence, stamp_val) =
-                    st.stamp_slot.push_full(cmd.seq, false, g.progress_vmap_ptr, ts_writes)?;
                 let pipe: &mut crate::fw::ClassicRenderPipe = &mut *st.pipe;
+                if reset_changed {
+                    pipe.slot_target = [0; CLASSIC_RENDER_SLOTS];
+                }
                 let rg = &pipe.rgraph;
                 let rw = &pipe.rwork;
                 let target_stamp = (stamp_val as u32).wrapping_mul(0x100);
                 let is_first_r = !pipe.registered;
                 let prev_submitted = pipe.submitted;
                 let prev_fs_target = pipe.last_target;
-                let rslot = (pipe.submitted as usize) % CLASSIC_RENDER_SLOTS;
                 let draw_uuid = (pipe.submitted as u32).wrapping_add(1);
                 pipe.submitted = pipe.submitted.wrapping_add(1);
                 pipe.last_target = target_stamp;
@@ -2631,6 +2749,9 @@ impl Queue {
                     self.stamp_slot.abort_all(e);
                     return Err(e);
                 }
+                pipe.slot_target[rslot] = target_stamp;
+                pipe.slot_ta_head[rslot] = ta_head;
+                pipe.slot_fs_head[rslot] = fs_head;
                 pipe.registered = true;
                 if !self.fw.is_healthy() {
                     st.stamp_slot.abort_all(EIO);
@@ -2646,24 +2767,6 @@ impl Queue {
                 fence
             } else {
                 /* SKSM Render (G17P HAL200 & M5 HAL300) */
-                /* Cross-engine ordering: if render waits on prior compute, sync before pushing fence */
-                if cmd.render.ta_prior_compute != 0 || cmd.render.frag_prior_compute != 0 {
-                    if let Some(cf) = self.stamp_slot.latest_pending() {
-                        if !shim::fence_is_signaled(cf.raw()) {
-                            // SAFETY: `cf.raw()` is a live referenced `struct dma_fence`.
-                            let ret = unsafe {
-                                bindings::dma_fence_wait_timeout(
-                                    cf.raw(),
-                                    true,
-                                    bindings::__msecs_to_jiffies(wait_ms) as isize,
-                                )
-                            };
-                            if ret <= 0 {
-                                return Err(if ret < 0 { Error::from_errno(ret as i32) } else { ETIMEDOUT });
-                            }
-                        }
-                    }
-                }
                 if g.sksm_render.is_none() {
                     g.sksm_render = Some(SksmRenderGraph::checkout_or_create(
                         ddev,
@@ -2680,8 +2783,18 @@ impl Queue {
                     core::ptr::null_mut(),
                     ts_writes,
                 )?;
-                let sr: &mut SksmRenderGraph = &mut **g.sksm_render.as_mut().ok_or(ENODEV)?;
                 let cur_rgen = self.fw.reset_generation();
+                if g.last_sksm_reset_gen != cur_rgen {
+                    g.last_sksm_reset_gen = cur_rgen;
+                    g.last_comp_kick = None;
+                    g.last_fs_kick = None;
+                }
+                let prior_comp_kick = if self.stamp_slot.in_flight() > 0 {
+                    g.last_comp_kick
+                } else {
+                    None
+                };
+                let sr: &mut SksmRenderGraph = &mut **g.sksm_render.as_mut().ok_or(ENODEV)?;
                 if sr.last_reset_gen != cur_rgen {
                     sr.last_reset_gen = cur_rgen;
                     sr.needs_reconfig = true;
@@ -2783,6 +2896,13 @@ impl Queue {
                         fsleep(Delta::from_micros(1000));
                     }
                     if !ok {
+                        self.fw.log_kick_timeout(
+                            "m5_rend_install",
+                            sr.fs_qid,
+                            self.vm.asid,
+                            self.render_stamp_slot.in_flight() as u32,
+                            500,
+                        );
                         return Err(ETIMEDOUT);
                     }
                     sr.m5_installed = true;
@@ -3068,15 +3188,34 @@ impl Queue {
                  * depends on render A's fragment output (or overlapping attachments), promote
                  * the wait onto TA (class 2) so TA(B) never overlaps 3D(A) on the same pair.
                  * On G17P HAL200, honor split TA vs FS barriers; independent passes always
-                 * keep full TA-over-3D overlap. */
-                let ta_prev_fs_dep = if ordinal > 0
+                 * keep full TA-over-3D overlap.
+                 * Cross-engine Compute -> TA/FS barriers also ride directly in KickEntry so
+                 * GPU-side VkEvent polling compute dispatches never stall the host ioctl. */
+                let mut ta_deps: [(u32, u64, u64); 2] = [(0, 0, 0); 2];
+                let mut ta_deps_len = 0usize;
+                if ordinal > 0
                     && (cmd.render.ta_prior_render != 0
                         || (is_m5 && cmd.render.frag_prior_render != 0))
                 {
-                    Some((sr.fs_qid, prev_ts, 2u64))
-                } else {
-                    None
-                };
+                    ta_deps[ta_deps_len] = (sr.fs_qid, prev_ts, 2u64);
+                    ta_deps_len += 1;
+                }
+                let mut ta_waited_comp = false;
+                if cmd.render.ta_prior_compute != 0 {
+                    if let Some((cqid, cts)) = prior_comp_kick {
+                        ta_deps[ta_deps_len] = (cqid, cts, 2u64);
+                        ta_deps_len += 1;
+                        ta_waited_comp = true;
+                    }
+                }
+                let mut fs_deps: [(u32, u64, u64); 2] = [(sr.ta_qid, kick_ts, 1u64), (0, 0, 0)];
+                let mut fs_deps_len = 1usize;
+                if cmd.render.frag_prior_compute != 0 && !ta_waited_comp {
+                    if let Some((cqid, cts)) = prior_comp_kick {
+                        fs_deps[fs_deps_len] = (cqid, cts, 2u64);
+                        fs_deps_len += 1;
+                    }
+                }
 
                 if !is_m5 {
                     /* Exact G17P HAL200 sequence:
@@ -3104,7 +3243,7 @@ impl Queue {
                             prio,
                             kick_ts,
                             prev_ts,
-                            Some((sr.ta_qid, kick_ts, 1)),
+                            &fs_deps[..fs_deps_len],
                             fs_desc_fw_va,
                             fs_desc_low_va,
                             sr.fs_qva,
@@ -3129,7 +3268,7 @@ impl Queue {
                             prio,
                             kick_ts,
                             prev_ts,
-                            ta_prev_fs_dep,
+                            &ta_deps[..ta_deps_len],
                             ta_desc_fw_va,
                             ta_desc_low_va,
                             sr.ta_qva,
@@ -3197,6 +3336,7 @@ impl Queue {
                     self.fw.ring_sksm_mailbox_doorbell(0, prio)?;
                 } else {
                     /* M5 HAL300 render submission */
+                    self.fw.note_m5_render_diag(&cmd.render, self.usc_exec_base);
                     // SAFETY: `ke_off + 0x200 <= 0x20000` and accounting cells are coherent.
                     unsafe {
                         let ta_ke = core::slice::from_raw_parts_mut(sr.ta_kick_ring.cpu.add(ke_off), 0x200);
@@ -3208,7 +3348,7 @@ impl Queue {
                             prio,
                             kick_ts,
                             prev_ts,
-                            ta_prev_fs_dep,
+                            &ta_deps[..ta_deps_len],
                             ta_desc_fw_va,
                             ta_desc_low_va,
                             sr.ta_qva,
@@ -3224,7 +3364,7 @@ impl Queue {
                             prio,
                             kick_ts,
                             prev_ts,
-                            Some((sr.ta_qid, kick_ts, 1)),
+                            &fs_deps[..fs_deps_len],
                             fs_desc_fw_va,
                             fs_desc_low_va,
                             sr.fs_qva,
@@ -3346,6 +3486,8 @@ impl Queue {
                     }
                 }
 
+                let fs_qid_rec = sr.fs_qid;
+                g.last_fs_kick = Some((fs_qid_rec, kick_ts));
                 g.last_render_seq = cmd.seq;
                 g.last_was_compute = false;
                 fence
@@ -3469,6 +3611,7 @@ impl PinnedDrop for Queue {
             self.vm.detach_classic_render_progress(prog_ptr);
         }
         let mut keep_qid_quarantined = false;
+        let mut quarantined_vm = false;
         if let Some(mut pipe) = comp_pipe {
             // SAFETY: offsets lie within `fw_scratch` (`CL_PIPE_SCRATCH_BYTES` = 0x5000).
             unsafe {
@@ -3525,19 +3668,39 @@ impl PinnedDrop for Queue {
                             sc.needs_reconfig = true;
                             self.fw.return_sksm_comp_graph(sc);
                         } else {
-                            /* Release timed out: keep VM/ASID pinned so firmware never faults on TTB0[asid]=0. */
+                            /* Release timed out: keep VM/ASID pinned (with user BOs evicted to scratch on last queue drop). */
+                            self.fw.log_sksm_quarantine(
+                                "compute",
+                                self.qid,
+                                self.vm.asid,
+                                true,
+                                sc.submitted,
+                                sc.item_prod,
+                                sc.read_item_done(),
+                            );
                             sc.pinned_vm = Some(self.vm.clone());
                             keep_qid_quarantined = true;
+                            quarantined_vm = true;
                             self.fw.quarantine_sksm_comp_graph(sc);
                         }
                     } else {
                         self.fw.return_sksm_comp_graph(sc);
                     }
                 } else if self.fw.is_healthy() {
-                    /* Keep VM/ASID pinned with quarantined graph so firmware FreeList/scheduler
-                     * never triggers an infinite unmapped-ASID recovery storm. */
+                    /* Keep VM/ASID pinned (with user BOs evicted to scratch on last queue drop)
+                     * so firmware never triggers an unmapped-ASID recovery storm. */
+                    self.fw.log_sksm_quarantine(
+                        "compute",
+                        self.qid,
+                        self.vm.asid,
+                        false,
+                        sc.submitted,
+                        sc.item_prod,
+                        sc.read_item_done(),
+                    );
                     sc.pinned_vm = Some(self.vm.clone());
                     keep_qid_quarantined = true;
+                    quarantined_vm = true;
                     self.fw.quarantine_sksm_comp_graph(sc);
                 } else {
                     drop(sc);
@@ -3598,8 +3761,19 @@ impl PinnedDrop for Queue {
                             self.fw.return_sksm_render_graph(slot_id, Some(sr));
                         } else {
                             /* Release timed out: never rebind a graph whose PBState may still be bound,
-                             * and keep its VM/ASID pinned until firmware shutdown. */
+                             * and keep its VM/ASID pinned (user BOs evicted to scratch on last queue drop). */
+                            let (d_ta, d_fs) = sr.read_pair_done();
+                            self.fw.log_sksm_quarantine(
+                                "render",
+                                sr.fs_qid,
+                                self.vm.asid,
+                                true,
+                                sr.submitted,
+                                (sr.ta_item_prod << 16) | (sr.fs_item_prod & 0xffff),
+                                (d_ta << 16) | (d_fs & 0xffff),
+                            );
                             sr.pinned_vm = Some(self.vm.clone());
+                            quarantined_vm = true;
                             self.fw.quarantine_sksm_render_graph(slot_id, sr);
                         }
                     } else {
@@ -3608,7 +3782,18 @@ impl PinnedDrop for Queue {
                 } else if self.fw.is_healthy() {
                     /* Never return an undrained SKSM render graph to the reusable pool:
                      * its firmware `pb_slot` may still be bound to the old VM. */
+                    let (d_ta, d_fs) = sr.read_pair_done();
+                    self.fw.log_sksm_quarantine(
+                        "render",
+                        sr.fs_qid,
+                        self.vm.asid,
+                        false,
+                        sr.submitted,
+                        (sr.ta_item_prod << 16) | (sr.fs_item_prod & 0xffff),
+                        (d_ta << 16) | (d_fs & 0xffff),
+                    );
                     sr.pinned_vm = Some(self.vm.clone());
+                    quarantined_vm = true;
                     self.fw.quarantine_sksm_render_graph(slot_id, sr);
                 } else {
                     drop(sr);
@@ -3621,6 +3806,7 @@ impl PinnedDrop for Queue {
         self.render_stamp_slot.detach_pages();
         crate::shim::vma_revoke(self.progress_bo.as_raw(), self.owner_file);
         crate::shim::vma_revoke(self.ring_bo.as_raw(), self.owner_file);
+        self.vm.note_queue_detached(quarantined_vm);
         if !keep_qid_quarantined {
             self.fw.free_qid(self.qid);
         }
