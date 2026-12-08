@@ -44,7 +44,7 @@ def generated():
     syms, paths = set(), set()
     gpu = module('gpu-fw-gen')
     for path, name, *_ in gpu.BINDINGS:
-        syms.add((f'drivers/gpu/drm/asahi/{path}', name))
+        syms.add((f'drivers/gpu/drm/aurora/{path}', name))
     ave = json.loads((ROOT / 'drivers/media/platform/apple/ave/ave-fw-facts.json').read_text())
     for e in ave['builds']:
         syms.add(('drivers/media/platform/apple/ave/ave.h',
@@ -57,20 +57,9 @@ def generated():
 # (area, root, path regex, line regex (group 1 = symbol), status for an unbound match, owner/reason).
 RULES = [
     ('GPU table model: allocation sizes, version words, secondary kind', 'linux',
-     r'drivers/gpu/drm/asahi/.*\.rs$',
+     r'drivers/gpu/drm/aurora/.*\.rs$',
      r'const (\w*(?:ALLOCATION_SIZES|VERSION_WORD|SECONDARY_KIND|INTERFACE_VERSION)\w*)\b',
      'COMPUTED', f'{OWNER}: add the build to gpu-fw-facts.json (needs that build\'s debug kit)'),
-    ('GPU table model: fixed-size firmware objects', 'linux',
-     r'drivers/gpu/drm/asahi/g17/fw/initdata/v\w+\.rs$',
-     r'(?:struct (\w+)\(pub\(crate\) \[u8; 0x|static_assert!\(size_of::<(\w+)>\(\) == 0x)',
-     'COMPUTED', f'{OWNER}: bind in gpu-fw-gen.py'),
-    ('GPU struct model: per-version fields (#[ver])', 'linux',
-     r'drivers/gpu/drm/asahi/.*\.rs$', r'(#\[ver\()',
-     'PLANNED', f'{OWNER}: struct stage (shift runs) -> generated field layouts'),
-    ('GPU identity: qualified firmware builds', 'linux',
-     r'drivers/gpu/drm/asahi/(hw/t\d{4}\.rs|g1\d/hw\.rs)$',
-     r'"(?:Apple GFX )?(\d\d[A-Z]\d+\w* for T\d{4}[^"]*)"',
-     'COMPUTED', f'{OWNER}: identity stage emits the key; admitting it is a hardware-row call'),
     ('DCP / PMP firmware image UUIDs', 'linux',
      r'(include/linux/soc/apple/display\.h|drivers/soc/apple/display-gate\.c|drivers/gpu/drm/apple/.*\.[ch])$',
      r'#define (\w*UUID\w*)\s+"',

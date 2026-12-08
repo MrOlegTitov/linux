@@ -10,6 +10,7 @@ mod driver;
 mod fence;
 mod file;
 mod fw;
+mod fwabi_tables;
 mod gem;
 mod initdata;
 mod queue;

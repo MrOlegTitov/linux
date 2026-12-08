@@ -3,7 +3,7 @@
 """The GPU facts file must equal the hand-written GPU InitData tables.
 
 Control: every binding of tools/aurora-fwabi/gpu-fw-gen.py finds its driver
-constant under drivers/gpu/drm/asahi and equals the facts, each bound GPU of
+constant under drivers/gpu/drm/aurora and equals the facts, each bound GPU of
 each build is checked, and the generated Rust constants parse back to the
 facts. Mutations prove the check reads each kind of fact: a changed policy
 size, a flipped version-word bit, a changed secondary kind, a changed struct
@@ -43,7 +43,7 @@ def main():
     ap.add_argument('--work')
     ap.add_argument('--mutation', choices=sorted(MUTATIONS))
     a = ap.parse_args()
-    facts = json.loads((gen.ASAHI / 'gpu-fw-facts.json').read_text())
+    facts = json.loads((gen.AURORA / 'gpu-fw-facts.json').read_text())
     if a.mutation:
         MUTATIONS[a.mutation](facts)
     work = Path(a.work or tempfile.mkdtemp(prefix='gpu-fw-gen-'))
@@ -51,12 +51,12 @@ def main():
     path = work / 'gpu-fw-facts.json'
     path.write_text(json.dumps(facts))
     index, builds, aliases = gen.load(path)
-    errors, used = gen.check(index, builds, gen.ASAHI)
+    errors, used = gen.check(index, builds, gen.AURORA)
     print('\n'.join(errors))
     assert not errors, 'the facts differ from the driver tables'
     bound = {(b, g) for _, _, _, b, g, _ in gen.BINDINGS}
     assert used == bound, f'unchecked bindings: {bound - used}'
-    assert {'G16X', 'G17G', 'G17X', 'G18G'} <= {g for _, g in used}, used
+    assert {'G16X', 'G17G', 'G17P', 'G17X', 'G18G'} <= {g for _, g in used}, used
     # The generated constants carry the facts back unchanged.
     text = gen.emit(builds)
     for build, chips in builds.items():

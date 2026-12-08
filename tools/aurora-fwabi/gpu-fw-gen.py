@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Generate the GPU InitData interface tables from drivers/gpu/drm/asahi/gpu-fw-facts.json.
+"""Generate the GPU InitData interface tables from drivers/gpu/drm/aurora/gpu-fw-facts.json.
 
 Each fact entry (firmware build, GPU) gives the 24-entry InitData allocation
 size table (indexed like the driver's ALLOC_* constants), the root version
@@ -13,11 +13,10 @@ Default: print, per entry, the Rust constants the driver would include:
     pub(crate) const FWABI_<GPU>_<BUILD>_VERSION_WORD: u64 = ...;
     pub(crate) const FWABI_<GPU>_<BUILD>_MAIN_SECONDARY_KIND: u32 = ...;
 
---check DIR compares the facts with the hand-written tables under DIR
-(drivers/gpu/drm/asahi): every binding below names a driver constant, array,
-u16 version array or fixed-size struct and the fact it must equal. Phase 1 of
-the move to generated tables: the facts must equal what the driver carries
-today. --coverage prints which facts no driver table carries yet.
+--check DIR compares the facts with the generated tables under DIR
+(drivers/gpu/drm/aurora): every binding below names a driver constant, array,
+u16 version array or fixed-size struct and the fact it must equal.
+--coverage prints which facts no driver table carries yet.
 
 Usage: tools/aurora-fwabi/gpu-fw-gen.py [--facts JSON] [--check DIR] [--coverage]
 """
@@ -28,35 +27,29 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-ASAHI = ROOT / 'drivers/gpu/drm/asahi'
+AURORA = ROOT / 'drivers/gpu/drm/aurora'
 
-# (file under drivers/gpu/drm/asahi, driver name, form, build, GPU, fact).
+# (file under drivers/gpu/drm/aurora, driver name, form, build, GPU, fact).
 # fact: 'sizes' (whole table), 'word', 'kind', or an allocation index name.
 BINDINGS = [
-    ('g17/fw/m5/initdata.rs', 'ABI_ALLOCATION_SIZES_26B123', 'array', '26B123', 'G18G', 'sizes'),
-    ('g18/fw/initdata.rs', 'KEXT_ALLOCATION_SIZES_26B123', 'array', '26B123', 'G18G', 'sizes'),
-    ('g17/fw/m5/initdata.rs', 'ABI_ALLOCATION_SIZES_26B123_M5', 'array', '26B123', 'G17X', 'sizes'),
-    ('g17/fw/m5/initdata.rs', 'COMMON26B123_INITDATA_VERSION_WORD', 'u64', '26B123', 'G18G', 'word'),
-    # The G17G build takes the common interface (g17/fw/m5/initdata.rs RootProfile::J873G18G26B123).
-    ('g17/fw/m5/initdata.rs', 'COMMON26B123_INITDATA_VERSION_WORD', 'u64', '26B123', 'G17G', 'word'),
-    ('g18/fw/initdata.rs', 'G18G_26B123_INITDATA_VERSION_WORD', 'u64', '26B123', 'G18G', 'word'),
-    ('g17/fw/m5/initdata.rs', 'M5_26B123_INITDATA_VERSION_WORD', 'u64', '26B123', 'G17X', 'word'),
-    ('g17/fw/m5/initdata.rs', 'COMMON26_MAIN_SECONDARY_KIND', 'u32', '26B123', 'G18G', 'kind'),
-    ('g17/fw/m5/initdata.rs', 'COMMON26_MAIN_SECONDARY_KIND', 'u32', '26B123', 'G17G', 'kind'),
-    ('g17/fw/m5/initdata.rs', 'COMMON26_MAIN_SECONDARY_KIND', 'u32', '26B123', 'G17X', 'kind'),
-    ('g17/fw/initdata/v26b123.rs', 'INTERFACE_VERSION', 'u16x4', '26B123', 'G16X', 'word'),
-    ('g17/fw/initdata/v26b123.rs', 'HardwareData', 'struct', '26B123', 'G16X', 'HW_DATA'),
-    ('g17/fw/initdata/v26b123.rs', 'PowerConfig', 'struct', '26B123', 'G16X', 'POLICY'),
-    ('g17/fw/initdata/v26b123.rs', 'MainConfig', 'struct', '26B123', 'G16X', 'MAIN_CONFIG'),
-    ('g17/fw/initdata/v26b123.rs', 'PowerState', 'struct', '26B123', 'G16X', 'STATUS_CONFIG'),
-    ('g17/fw/initdata/v26b123.rs', 'AonTable', 'struct', '26B123', 'G16X', 'AON_PTD'),
+    ('fwabi_tables.rs', 'FWABI_G16X_26B123_ALLOCATION_SIZES', 'array', '26B123', 'G16X', 'sizes'),
+    ('fwabi_tables.rs', 'FWABI_G16X_26B123_VERSION_WORD', 'u64', '26B123', 'G16X', 'word'),
+    ('fwabi_tables.rs', 'FWABI_G16X_26B123_MAIN_SECONDARY_KIND', 'u32', '26B123', 'G16X', 'kind'),
+    ('fwabi_tables.rs', 'FWABI_G17G_26B123_ALLOCATION_SIZES', 'array', '26B123', 'G17G', 'sizes'),
+    ('fwabi_tables.rs', 'FWABI_G17G_26B123_VERSION_WORD', 'u64', '26B123', 'G17G', 'word'),
+    ('fwabi_tables.rs', 'FWABI_G17G_26B123_MAIN_SECONDARY_KIND', 'u32', '26B123', 'G17G', 'kind'),
+    ('fwabi_tables.rs', 'FWABI_G17P_26B123_ALLOCATION_SIZES', 'array', '26B123', 'G17P', 'sizes'),
+    ('fwabi_tables.rs', 'FWABI_G17P_26B123_VERSION_WORD', 'u64', '26B123', 'G17P', 'word'),
+    ('fwabi_tables.rs', 'FWABI_G17P_26B123_MAIN_SECONDARY_KIND', 'u32', '26B123', 'G17P', 'kind'),
+    ('fwabi_tables.rs', 'FWABI_G17X_26B123_ALLOCATION_SIZES', 'array', '26B123', 'G17X', 'sizes'),
+    ('fwabi_tables.rs', 'FWABI_G17X_26B123_VERSION_WORD', 'u64', '26B123', 'G17X', 'word'),
+    ('fwabi_tables.rs', 'FWABI_G17X_26B123_MAIN_SECONDARY_KIND', 'u32', '26B123', 'G17X', 'kind'),
+    ('fwabi_tables.rs', 'FWABI_G18G_26B123_ALLOCATION_SIZES', 'array', '26B123', 'G18G', 'sizes'),
+    ('fwabi_tables.rs', 'FWABI_G18G_26B123_VERSION_WORD', 'u64', '26B123', 'G18G', 'word'),
+    ('fwabi_tables.rs', 'FWABI_G18G_26B123_MAIN_SECONDARY_KIND', 'u32', '26B123', 'G18G', 'kind'),
 ]
 
-# Known, deliberate differences between a GPU's facts and the table the driver gives it.
-NOTES = {
-    ('26B123', 'G17G'): 'runs the common 26B123 table (G18G); its own POLICY is smaller (driver over-allocates)',
-    ('26B123', 'G17P'): 'no 27.2 InitData path on main yet; the T8140 27.2 work is linux#5026',
-}
+NOTES = {}
 
 
 def num(v):
@@ -137,7 +130,7 @@ def check(index, builds, root):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--facts', default=ASAHI / 'gpu-fw-facts.json')
+    ap.add_argument('--facts', default=AURORA / 'gpu-fw-facts.json')
     ap.add_argument('--check', metavar='DIR')
     ap.add_argument('--coverage', action='store_true')
     a = ap.parse_args()

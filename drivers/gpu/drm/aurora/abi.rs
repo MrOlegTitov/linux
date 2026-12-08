@@ -6,6 +6,7 @@
 #![allow(dead_code)]
 
 use crate::chip::ChipSpec;
+use crate::fwabi_tables;
 use crate::shim;
 use kernel::bindings;
 use kernel::uapi;
@@ -14,9 +15,9 @@ use kernel::uapi;
 pub(crate) const ROOT_VER_CLASSIC_G16G_27_2: u64 = 0x0c8a_836f_0392_04b8;
 pub(crate) const ROOT_VER_CLASSIC_G15_27_2: u64 = 0x0c8a_836f_0394_04b8;
 pub(crate) const ROOT_VER_HAL200_26_6: u64 = 0x0c8a_a322_0396_04c0;
-pub(crate) const ROOT_VER_HAL200_27_2: u64 = 0x0c8b_6339_8398_04c0;
+pub(crate) const ROOT_VER_HAL200_27_2: u64 = fwabi_tables::FWABI_G16X_26B123_VERSION_WORD;
 pub(crate) const ROOT_VER_HAL300_27_0: u64 = 0x0c8e_0339_8728_04c0;
-pub(crate) const ROOT_VER_HAL300_27_2: u64 = 0x0c8e_4339_8728_04c0;
+pub(crate) const ROOT_VER_HAL300_27_2: u64 = fwabi_tables::FWABI_G17X_26B123_VERSION_WORD;
 
 /* Verified DevCtl opcodes */
 pub(crate) const DEVCTL_IDLE_POWER_OFF: u32 = 0x0a;
@@ -149,9 +150,9 @@ static PROFILE_HAL300_27_2: AbiProfile = AbiProfile {
     minor: 2,
     patch: 0,
     initdata_root_size: 0xc000,
-    hwdata_a_size: 0x2850,
-    hwdata_b_size: 0x12728,
-    policy_size: 0x1ca0,
+    hwdata_a_size: fwabi_tables::FWABI_G17X_26B123_ALLOCATION_SIZES[0],
+    hwdata_b_size: fwabi_tables::FWABI_G17X_26B123_ALLOCATION_SIZES[4],
+    policy_size: fwabi_tables::FWABI_G17X_26B123_ALLOCATION_SIZES[22],
     queue_record_size: 0x0080,
     kick_entry_size: 0x0200,
     hwdata_bands: &[],

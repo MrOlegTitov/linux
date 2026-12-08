@@ -18,7 +18,7 @@ on:
       - 'drivers/accel/ane/**'
       - 'drivers/dma/apple-sio*'
       - 'drivers/gpu/drm/apple/**'
-      - 'drivers/gpu/drm/asahi/**'
+      - 'drivers/gpu/drm/aurora/**'
       - 'drivers/hid/spi-hid/**'
       - 'drivers/iommu/**'
       - 'drivers/media/platform/apple/**'
@@ -56,7 +56,7 @@ on:
       - 'drivers/accel/ane/**'
       - 'drivers/dma/apple-sio*'
       - 'drivers/gpu/drm/apple/**'
-      - 'drivers/gpu/drm/asahi/**'
+      - 'drivers/gpu/drm/aurora/**'
       - 'drivers/hid/spi-hid/**'
       - 'drivers/iommu/**'
       - 'drivers/media/platform/apple/**'
@@ -94,7 +94,7 @@ on:
       - 'drivers/accel/ane/**'
       - 'drivers/dma/apple-sio*'
       - 'drivers/gpu/drm/apple/**'
-      - 'drivers/gpu/drm/asahi/**'
+      - 'drivers/gpu/drm/aurora/**'
       - 'drivers/hid/spi-hid/**'
       - 'drivers/iommu/**'
       - 'drivers/media/platform/apple/**'
@@ -188,7 +188,7 @@ jobs:
           scripts/kconfig/merge_config.sh -m .config arch/arm64/configs/asahi.config
           make LLVM=1 ARCH=arm64 olddefconfig
           # A driver that drops out of the configuration would build nothing and pass.
-          for opt in RUST=y DRM_ASAHI=m DRM_APPLE=m DRM_ACCEL_ANE=m VIDEO_APPLE_AVD=m \
+          for opt in RUST=y DRM_AURORA=m DRM_APPLE=m DRM_ACCEL_ANE=m VIDEO_APPLE_AVD=m \
                      NVME_APPLE=m APPLE_DART=y PCIE_APPLE=y USB4=m USB4_APPLE_SOC=m \
                      SPI_HID_APPLE_OF=m MFD_MACSMC=y MACSMC_POWER=m POWER_RESET_MACSMC=m \
                      APPLE_SEP=m APPLE_SIO=m MT7932_FULLMAC=m SND_SOC_APPLE_MACAUDIO=m \
@@ -202,7 +202,7 @@ jobs:
             drivers/accel/ane/ \
             drivers/dma/apple-sio.o \
             drivers/gpu/drm/apple/ \
-            drivers/gpu/drm/asahi/ \
+            drivers/gpu/drm/aurora/ \
             drivers/hid/spi-hid/ \
             drivers/iommu/ \
             drivers/media/platform/apple/ \

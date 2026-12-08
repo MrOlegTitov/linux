@@ -36,8 +36,8 @@
 /arch/arm64/boot/dts/apple/t6050*               @aurora-silicon/core @aurora-silicon/omarchy-mac @aurora-silicon/aurora-maintainers
 
 # area: gpu
-/drivers/gpu/drm/asahi/                         @aurora-silicon/core @aurora-silicon/omarchy-mac @aurora-silicon/aurora-maintainers @DjDeveloperr
-/include/uapi/drm/asahi_drm.h                   @aurora-silicon/core @aurora-silicon/omarchy-mac @aurora-silicon/aurora-maintainers @DjDeveloperr
+/drivers/gpu/drm/aurora/                        @aurora-silicon/core @aurora-silicon/omarchy-mac @aurora-silicon/aurora-maintainers @DjDeveloperr
+/include/uapi/drm/aurora_drm.h                  @aurora-silicon/core @aurora-silicon/omarchy-mac @aurora-silicon/aurora-maintainers @DjDeveloperr
 /tools/asahi/                                   @aurora-silicon/core @aurora-silicon/omarchy-mac @aurora-silicon/aurora-maintainers @DjDeveloperr
 
 # area: display

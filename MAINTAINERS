@@ -2880,8 +2880,9 @@ F:	include/linux/irqchip/irq-apple-aic.h
 F:	include/linux/mfd/macsmc.h
 F:	include/linux/phy/apple-atc.h
 F:	include/linux/phy/apple-t6040-cio.h
+F:	drivers/gpu/drm/aurora/
 F:	include/linux/soc/apple/*
-F:	include/uapi/drm/asahi_drm.h
+F:	include/uapi/drm/aurora_drm.h
 F:	include/uapi/linux/apple-sep.h
 F:	net/bluetooth/brcm.c
 F:	net/bluetooth/brcm.h
